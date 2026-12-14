@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+dexunprotector_out/
+.pytest_cache/
+.uv/
+captured_keys.json

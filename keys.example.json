@@ -1,0 +1,11 @@
+{
+  "keys": [
+    {
+      "id": "your-build",
+      "assets_sha256": "<sha256 of any asset that carries the container>",
+      "cert_sha256": "<sha256 of the APK signer certificate>",
+      "apk_sha256": "<sha256 of the APK>",
+      "header": "<44-byte key || nonce as 88 hex chars>"
+    }
+  ]
+}

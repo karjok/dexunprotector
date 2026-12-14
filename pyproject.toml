@@ -1,0 +1,28 @@
+[project]
+name = "dexunprotector"
+version = "1.8.0"
+description = "Offline DEX extractor for DexProtector-protected APKs"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pycryptodome>=3.20",
+    "zstandard>=0.22",
+]
+
+[project.scripts]
+dexunprotector = "dexunprotector.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dexunprotector"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
