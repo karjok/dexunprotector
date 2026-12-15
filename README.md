@@ -56,17 +56,20 @@ It is intended for security researchers, reverse engineers, and application team
 
 ### DEX output
 
+- **Public and decrypted DEX.** The APK's plaintext `classes*.dex` are written as `public_*.dex` (loader and libraries), while the recovered protected payload is written as `decrypted_*.dex`. Identical payloads are deduplicated.
 - **Structural validation.** DEX headers, section bounds, and the `map_list` are checked before a candidate is accepted.
 - **Metadata repair.** The Adler-32 checksum and SHA-1 signature are recomputed so extracted files are valid DEX containers.
 - **Deduplication and classification.** Identical DEX files are written once. Each output is labeled as the application DEX, a numbered app DEX, a multidex fragment, or a numbered `dexN` fragment based on the manifest package and class descriptors.
 
 ### Analysis hand-off
 
-- **Usually automatic index maps.** A direct DEX call-site scan writes `strings.tsv` and `access.tsv` next to extracted DEX files when the stub patterns can be discovered from the plaintext stub.
-- **jadx integration.** `--jadx` decompiles every extracted DEX. `--reconstruct` additionally annotates jadx sources with searchable string and Hide-Access index placeholders and writes `reconstructed/` maps with file and line information.
-- **Static string decryption for the profiled 17.x build.** When the build is recognised, the tool decrypts the per-build string table from the protected asset and writes `strings_plain.tsv` (`index`, `dex`, caller, plaintext). Entries are AES-128-CTR with a counter bound to the Java hash of the calling class, followed by a fixed byte shuffle. No device is involved.
+- **Consolidated maps at the app root.** `strings.tsv` and `access.tsv` are written in the app output folder. `strings.tsv` has `index`, `placeholder`, `plaintext`, `dex`, `caller`, `file`, and `line`; `access.tsv` has `index`, `dex`, `caller`, `file`, and `line`.
+- **Static string decryption for the profiled 17.x build.** When the build is recognised, the tool decrypts the per-build string table from the protected asset. Entries are AES-128-CTR with a counter bound to the Java hash of the calling class, followed by a fixed byte shuffle. No device is involved.
 - **Explicit string headers for other builds.** `--table-header` (44 bytes) and `--string-header` (66 bytes) run the same string pipeline on any build whose two PRF headers are known; the table format and ciphers are build-independent.
-- **Index maps as a fallback.** When the string layer cannot be derived, `strings.tsv` still exposes encoded indices and candidate interpretations for later resolution against the string pool and access mapping.
+- **Automatic jadx annotation.** `--jadx` decompiles every extracted DEX (public and decrypted) and rewrites the sources so decrypted literals appear as real Java strings, with the original placeholder kept as a trailing comment (for example `"text" /* <STR:0001> */`). Unresolved literals keep the placeholder; no separate pass or manual mapping is needed.
+- **jadx-gui project.** With `--jadx`, the tool also writes `<app>.jadx`, a jadx-gui project that opens both the public and decrypted DEX in one window.
+- **Progress feedback.** Long steps print status lines (asset scan, DEX writes, string table, each jadx input, annotation, maps); `-q` suppresses them.
+- **Index maps as a fallback.** When the string layer cannot be derived, `strings.tsv` still exposes encoded indices for later resolution against the string pool and access mapping.
 
 ### Interfaces and operations
 
@@ -568,8 +571,8 @@ For a batch of targets, the CLI exits `0` if any target produced DEX. Inspect th
 | `--no-derive` | Disable offline derivation. | Off |
 | `--keys PATH` | Read this key database instead of the bundled and per-user databases. Also used as the destination for captured keys. | Bundled + per-user databases |
 | `--max-ct N` | Maximum ciphertext bytes read per container frame. | Unbounded |
-| `--jadx` | Decompile each extracted DEX with jadx. | Off |
-| `--reconstruct` | Annotate jadx sources and write reconstructed maps. Implies `--jadx`. | Off |
+| `--jadx` | Decompile every extracted DEX (public and decrypted), annotate the sources with decrypted literals, and write a `<app>.jadx` project. | Off |
+| `--reconstruct` | Deprecated alias for `--jadx`; annotation is automatic now. | Off |
 | `--capture PACKAGE` | Dedicated runtime capture; cannot be combined with positional targets, `--runtime`, `--header`, or derive flags. | None |
 | `--runtime` | Attempt runtime capture on a key miss for a protected target. | Off |
 | `--serial SERIAL` | `adb` device serial for pulls and capture. | `adb` default |

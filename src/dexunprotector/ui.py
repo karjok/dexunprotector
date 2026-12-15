@@ -128,6 +128,7 @@ class Printer:
                                  f"{format_size(item.plaintext_size)}")
         rows = [
             [
+                item.visibility,
                 "APP" if item.kind == "app" else item.kind,
                 f"{item.classes:,}",
                 f"{item.strings:,}",
@@ -138,9 +139,9 @@ class Printer:
             for item in report.dexes
         ]
         self.table(
-            ["KIND", "CLASSES", "STRINGS", "SIZE", "SHA-256", "FILE"],
+            ["VIS", "KIND", "CLASSES", "STRINGS", "SIZE", "SHA-256", "FILE"],
             rows,
-            ["left", "right", "right", "right", "left", "left"],
+            ["left", "left", "right", "right", "right", "left", "left"],
         )
         if not report.dexes:
             self.warn("no DEX found in the container")

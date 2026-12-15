@@ -22,9 +22,11 @@ def test_annotate_tree(tmp_path):
     java = src / "A.java"
     java.write_text(SOURCE, encoding="utf-8")
 
-    counts = reconstruct.annotate_tree(str(tmp_path))
-    assert counts["strings"] == 3
+    counts, positions, access_positions = reconstruct.annotate_tree(str(tmp_path))
+    assert counts["strings"] == 0
+    assert counts["unresolved"] == 3
     assert counts["access"] == 2
+    assert positions == {}
 
     text = java.read_text(encoding="utf-8")
     assert '"<STR:F7DD>"' in text
@@ -33,15 +35,35 @@ def test_annotate_tree(tmp_path):
     assert "LibApp.a(5867 /*HA*/" in text
     assert "LibApp.a(1234 /*HA*/" in text
 
-    strings = (tmp_path / "reconstructed" / "strings.tsv").read_text()
-    assert "F7DD" in strings and "2C32:0001" in strings
-    access = (tmp_path / "reconstructed" / "access.tsv").read_text()
-    assert "5867" in access and "1234" in access
+    assert (tmp_path / "reconstructed").exists() is False
 
     # idempotent
     reconstruct.annotate_tree(str(tmp_path))
     text2 = java.read_text(encoding="utf-8")
     assert text2 == text
+
+
+def test_annotate_plaintext(tmp_path):
+    src = tmp_path / "sources" / "a"
+    src.mkdir(parents=True)
+    java = src / "A.java"
+    java.write_text(SOURCE, encoding="utf-8")
+
+    plaintext = {
+        (0xF7DD, "La/A;"): "Hello, world",
+        (0x12C32, "La/A;"): 'quote " and \\ slash',
+    }
+    counts, positions, _access = reconstruct.annotate_tree(
+        str(tmp_path), plaintext=plaintext
+    )
+    assert counts["strings"] == 2
+    assert counts["unresolved"] == 1
+    assert positions[(0xF7DD, "La/A;")][1] == 3
+
+    text = java.read_text(encoding="utf-8")
+    assert '"Hello, world" /* <STR:F7DD> */' in text
+    assert '"quote \\" and \\\\ slash" /* <STR:2C32:0001> */' in text
+    assert '"<STR:0070:006C:0061:0069:006E>"' in text
 
 
 def test_decode_java_escapes():
@@ -60,14 +82,15 @@ def test_generic_patterns(tmp_path):
         'ProtectedApp.s("untouched");',
         encoding="utf-8",
     )
-    counts = reconstruct.annotate_tree(
+    counts, _positions, _access = reconstruct.annotate_tree(
         str(tmp_path),
         patterns={
             "strings": [("ProtectedApplication", "s")],
             "access": [("LibApplication", "i")],
         },
     )
-    assert counts == {"strings": 1, "access": 1}
+    assert counts["unresolved"] == 1
+    assert counts["access"] == 1
     text = java.read_text(encoding="utf-8")
     assert '"<STR:F7DD>"' in text
     assert "LibApplication.i(42 /*HA*/" in text

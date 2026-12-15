@@ -1,28 +1,11 @@
-"""Minimal index-based reconstruction of DexProtector output.
-
-The decrypted DEX is valid bytecode, but DexProtector keeps two layers that
-jadx cannot resolve offline:
-
-* ``<Protected...>.s("<encoded>")`` - native string decryption.  The argument
-  is an index (or index pair) into the DexProtector string pool, not the
-  string.
-* ``<Lib...>.a(<index>, ...)`` - Hide Access.  The real method/field is
-  resolved at runtime from the mapping table.
-
-The concrete class/method names are build-specific.  They are discovered from
-the plaintext stub DEX by :mod:`dexunprotector.stub` and passed in as
-``patterns``.  This module does not pretend to decrypt either layer; it
-rewrites the jadx sources with stable, searchable placeholders and writes TSV
-maps so the IDs can be resolved against the decrypted pools:
-
-    ProtectedApp.s("...")    ->  "<STR:2C32:0001>"
-    LibApp.a(5867, ...)      ->  LibApp.a(5867 /*HA*/, ...)
-"""
+"""Annotate jadx sources with DexProtector string/access information."""
 
 from __future__ import annotations
 
 import os
 import re
+
+from . import stub
 
 _LEGACY = {
     "strings": [("ProtectedApp", "s")],
@@ -30,14 +13,8 @@ _LEGACY = {
 }
 
 _ESCAPES = {
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-    "b": "\b",
-    "f": "\f",
-    "\\": "\\",
-    '"': '"',
-    "'": "'",
+    "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r",
+    '"': '"', "'": "'", "\\": "\\",
 }
 
 
@@ -122,6 +99,44 @@ def _candidates(units: list[int]) -> tuple[str, str, str, str]:
     )
 
 
+def _token_index(units: list[int]) -> int | None:
+    if not 1 <= len(units) <= 2:
+        return None
+    return units[0] | ((units[1] << 16) if len(units) == 2 else 0)
+
+
+def _descriptor_of(path: str, root: str) -> str | None:
+    rel = os.path.relpath(path, root).replace(os.sep, "/")
+    if rel.startswith("sources/"):
+        rel = rel[len("sources/"):]
+    elif "/sources/" in rel:
+        rel = rel.split("/sources/", 1)[1]
+    if not rel.endswith(".java"):
+        return None
+    return "L" + rel[:-5] + ";"
+
+
+def _java_literal(text: str) -> str:
+    out: list[str] = []
+    for char in text:
+        code = ord(char)
+        if char == "\\":
+            out.append("\\\\")
+        elif char == '"':
+            out.append('\\"')
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
 def _string_regex(class_name: str, method: str) -> re.Pattern:
     return re.compile(
         rf'\b{re.escape(class_name)}\.{re.escape(method)}'
@@ -135,14 +150,18 @@ def _access_regex(class_name: str, method: str) -> re.Pattern:
     )
 
 
-def annotate_tree(root: str, map_dir: str | None = None,
-                  patterns: dict | None = None) -> dict[str, int]:
-    """Rewrite ``*.java`` under *root* and write ``strings.tsv`` / ``access.tsv``.
+def annotate_tree(root: str, patterns: dict | None = None,
+                  plaintext: dict[tuple[int, str], str] | None = None
+                  ) -> tuple[dict[str, int], dict, dict]:
+    """Rewrite ``*.java`` under *root*.
 
-    ``patterns`` is the result of :func:`dexunprotector.stub.find_patterns`.
-    When it is absent or empty, the legacy ``ProtectedApp.s`` / ``LibApp.a``
-    names are used.
+    ``plaintext`` maps ``(token_index, caller_descriptor)`` to the decrypted
+    literal.  Resolved calls become ``"text" /* <STR:...> */``; unresolved
+    calls keep the index placeholder.  The function returns
+    ``(counts, string_positions, access_positions)`` where the position maps
+    are keyed by ``(index, descriptor)`` and ``(index, descriptor)``.
     """
+    plaintext = plaintext or {}
     patterns = patterns or _LEGACY
     string_pairs = patterns.get("strings") or []
     access_pairs = patterns.get("access") or []
@@ -151,21 +170,19 @@ def annotate_tree(root: str, map_dir: str | None = None,
         string_pairs = patterns["strings"]
         access_pairs = patterns["access"]
 
-    map_dir = map_dir or os.path.join(root, "reconstructed")
-    os.makedirs(map_dir, exist_ok=True)
-
-    string_rows: list[str] = []
-    access_rows: list[str] = []
-    seen_strings: set[tuple[str, str]] = set()
-    seen_access: set[str] = set()
+    string_positions: dict[tuple[int, str], tuple[str, int]] = {}
+    access_positions: dict[tuple[int, str], tuple[str, int]] = {}
+    resolved = 0
+    unresolved = 0
 
     for dirpath, _dirs, files in os.walk(root):
-        if os.path.relpath(dirpath, root).startswith("reconstructed"):
-            continue
         for name in sorted(files):
             if not name.endswith(".java"):
                 continue
             path = os.path.join(dirpath, name)
+            descriptor = _descriptor_of(path, root)
+            if descriptor is None:
+                continue
             try:
                 with open(path, encoding="utf-8", errors="replace") as fh:
                     original = fh.read()
@@ -174,45 +191,39 @@ def annotate_tree(root: str, map_dir: str | None = None,
             if "(" not in original:
                 continue
 
-            current = original
+            text = original
 
             def replace_string(match: re.Match) -> str:
+                nonlocal resolved, unresolved
                 literal = match.group(1)
                 units = _decode_literal(literal)
                 holder = _placeholder(units)
-                c16, c15, i15, i32 = _candidates(units)
-                rel = os.path.relpath(path, root)
-                line = current.count("\n", 0, match.start()) + 1
-                key = (holder, literal)
-                if key not in seen_strings:
-                    seen_strings.add(key)
-                    string_rows.append(
-                        "\t".join([holder, literal, c16, c15, i15, i32, rel, str(line)])
-                    )
+                line = text.count("\n", 0, match.start()) + 1
+                index = _token_index(units)
+                if index is not None:
+                    value = plaintext.get((index, descriptor))
+                    if value is not None:
+                        resolved += 1
+                        string_positions[(index, descriptor)] = (path, line)
+                        return f'"{_java_literal(value)}" /* {holder} */'
+                unresolved += 1
                 return f'"{holder}"'
 
-            def make_access_replacer(class_name: str, method: str):
-                def replace_access(match: re.Match) -> str:
-                    index = match.group(1)
-                    rel = os.path.relpath(path, root)
-                    line = current.count("\n", 0, match.start()) + 1
-                    key = f"{index}\t{rel}\t{line}"
-                    if key not in seen_access:
-                        seen_access.add(key)
-                        access_rows.append(key)
+            for class_name, method in string_pairs:
+                text = _string_regex(class_name, method).sub(replace_string, text)
+
+            for class_name, method in access_pairs:
+                def replace_access(match: re.Match,
+                                   class_name=class_name, method=method) -> str:
+                    index = int(match.group(1))
+                    line = text.count("\n", 0, match.start()) + 1
+                    access_positions[(index, descriptor)] = (path, line)
                     return f"{class_name}.{method}({index} /*HA*/"
 
-                return replace_access
-
-            text = original
-            for class_name, method in string_pairs:
-                current = text
-                text = _string_regex(class_name, method).sub(replace_string, text)
-            for class_name, method in access_pairs:
-                current = text
                 text = _access_regex(class_name, method).sub(
-                    make_access_replacer(class_name, method), text
+                    replace_access, text
                 )
+
             if text != original:
                 try:
                     with open(path, "w", encoding="utf-8") as fh:
@@ -220,15 +231,9 @@ def annotate_tree(root: str, map_dir: str | None = None,
                 except OSError:
                     continue
 
-    with open(os.path.join(map_dir, "strings.tsv"), "w", encoding="utf-8") as fh:
-        fh.write("placeholder\tliteral\tunit0\tunit0_low15\tindex15\tindex32\tfile\tline\n")
-        fh.write("\n".join(string_rows))
-        if string_rows:
-            fh.write("\n")
-    with open(os.path.join(map_dir, "access.tsv"), "w", encoding="utf-8") as fh:
-        fh.write("index\tfile\tline\n")
-        fh.write("\n".join(access_rows))
-        if access_rows:
-            fh.write("\n")
-
-    return {"strings": len(string_rows), "access": len(access_rows)}
+    return (
+        {"strings": resolved, "unresolved": unresolved,
+         "access": len(access_positions)},
+        string_positions,
+        access_positions,
+    )

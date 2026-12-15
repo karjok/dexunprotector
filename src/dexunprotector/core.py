@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import re
 import struct
@@ -27,6 +28,7 @@ class DexFile:
     sha256: str
     first_class: str | None = None
     is_app: bool = False
+    visibility: str = "decrypted"
 
 
 @dataclass
@@ -116,56 +118,11 @@ def _jadx(path: str, out_dir: str) -> str:
     return target
 
 
-def _write_default_maps(context_apk: str, out_dir: str,
-                        written: list[tuple[str, bytes]], report: Report) -> None:
-    """Write ``strings.tsv`` / ``access.tsv`` next to the extracted DEX."""
-    try:
-        patterns = stub_mod.find_descriptors(context_apk)
-    except (OSError, ValueError, IndexError):
-        patterns = {"strings": [], "access": []}
-    if not patterns.get("strings") and not patterns.get("access"):
-        return
-
-    merged_strings: dict[str, tuple] = {}
-    merged_access: dict[str, tuple] = {}
-    for filename, data in written:
-        try:
-            strings, access = dexmap_mod.scan(data, patterns, filename)
-        except (struct.error, ValueError, IndexError):
-            continue
-        for key, value in strings.items():
-            merged_strings.setdefault(key, value)
-        for key, value in access.items():
-            merged_access.setdefault(key, value)
-
-    strings_path = os.path.join(out_dir, "strings.tsv")
-    access_path = os.path.join(out_dir, "access.tsv")
-
-    def clean(value: str) -> str:
-        return value.encode("unicode_escape").decode("ascii")
-
-    with open(strings_path, "w", encoding="utf-8") as fh:
-        fh.write("placeholder\tliteral\tunit0\tunit0_low15\tindex15\t"
-                 "index32\tdex\tcaller\n")
-        for key in sorted(merged_strings):
-            literal, c16, c15, i15, i32, label, caller = merged_strings[key]
-            fh.write("\t".join(
-                [key, clean(literal), c16, c15, i15, i32, label, caller]
-            ) + "\n")
-
-    with open(access_path, "w", encoding="utf-8") as fh:
-        fh.write("index\tdex\tcaller\n")
-        for key in sorted(merged_access, key=lambda item: int(item)):
-            label, caller = merged_access[key]
-            fh.write("\t".join([key, label, caller]) + "\n")
-
-    report.maps = {"strings": strings_path, "access": access_path}
-
-
-def _write_plain_strings(context_apk: str, blobs: dict[str, bytes],
-                         written: list[tuple[str, bytes]], out_dir: str,
-                         headers: dict, report: Report) -> None:
-    """Decrypt the 17.x string table and write ``strings_plain.tsv``."""
+def _collect_plain_strings(context_apk: str, blobs: dict[str, bytes],
+                          written: list[tuple[str, bytes]],
+                          headers: dict, report: Report
+                          ) -> dict[tuple[int, str], str]:
+    """Decrypt every reachable literal from the static string table."""
     asset = None
     wanted = headers.get("asset_sha256")
     if wanted:
@@ -179,15 +136,15 @@ def _write_plain_strings(context_apk: str, blobs: dict[str, bytes],
                 asset = blob
                 break
     if asset is None:
-        return
+        return {}
     entries = strings_mod.table_entries(asset, headers["table"])
     if entries is None:
         report.warnings.append("protected asset: resource table not recognised")
-        return
+        return {}
     found = strings_mod.find_string_table(asset, entries, headers["string"])
     if found is None:
         report.warnings.append("protected asset: string table not recognised")
-        return
+        return {}
     _offset, _length, payload, items = found
 
     try:
@@ -195,26 +152,60 @@ def _write_plain_strings(context_apk: str, blobs: dict[str, bytes],
     except (OSError, ValueError, IndexError):
         patterns = {"strings": [], "access": []}
     if not patterns.get("strings"):
-        return
+        return {}
 
-    rows: dict[tuple[int, str, str], str] = {}
+    plaintext: dict[tuple[int, str], str] = {}
     for filename, data in written:
         try:
-            sites = list(strings_mod.call_sites(data, patterns, filename))
+            sites = strings_mod.call_sites(data, patterns, filename)
         except (struct.error, ValueError, IndexError):
             continue
-        for index, descriptor, label in sites:
-            if index >= len(items):
+        for index, descriptor, _label in sites:
+            if index >= len(items) or (index, descriptor) in plaintext:
                 continue
             dotted = descriptor[1:-1].replace("/", ".") \
                 if descriptor.startswith("L") else descriptor
             try:
-                text = strings_mod.decrypt_entry(
+                plaintext[(index, descriptor)] = strings_mod.decrypt_entry(
                     payload, items[index], index, dotted, headers["string"]
                 )
             except (IndexError, ValueError, UnicodeError):
                 continue
-            rows[(index, descriptor, label)] = text
+    return plaintext
+
+
+def _write_default_maps(context_apk: str, out_dir: str,
+                        written: list[tuple[str, bytes]], report: Report,
+                        plaintext: dict[tuple[int, str], str] | None = None,
+                        positions: dict | None = None,
+                        access_positions: dict | None = None) -> None:
+    """Write consolidated ``strings.tsv`` / ``access.tsv`` at the app root."""
+    plaintext = plaintext or {}
+    positions = positions or {}
+    access_positions = access_positions or {}
+    try:
+        patterns = stub_mod.find_descriptors(context_apk)
+    except (OSError, ValueError, IndexError):
+        patterns = {"strings": [], "access": []}
+    if not patterns.get("strings") and not patterns.get("access"):
+        return
+
+    string_rows: dict[tuple[int, str], tuple] = {}
+    access_rows: dict[tuple[int, str], tuple] = {}
+    for filename, data in written:
+        try:
+            strings, access = dexmap_mod.scan(data, patterns, filename)
+        except (struct.error, ValueError, IndexError):
+            continue
+        for value in strings.values():
+            _literal, _c16, _c15, _i15, i32, label, caller = value
+            index = int(i32, 16)
+            descriptor = caller.split("->", 1)[0]
+            string_rows.setdefault((index, descriptor), (label, caller))
+        for key, value in access.items():
+            label, caller = value
+            descriptor = caller.split("->", 1)[0]
+            access_rows.setdefault((int(key), descriptor), (label, caller))
 
     def clean(value: str) -> str:
         out = []
@@ -226,15 +217,76 @@ def _write_plain_strings(context_apk: str, blobs: dict[str, bytes],
                 out.append(char)
         return "".join(out)
 
-    path = os.path.join(out_dir, "strings_plain.tsv")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("index\tdex\tcaller\tplaintext\n")
-        for key in sorted(rows):
-            index, descriptor, label = key
-            fh.write("\t".join(
-                [str(index), label, descriptor, clean(rows[key])]
-            ) + "\n")
-    report.maps["strings_plain"] = path
+    def place(source: dict, key):
+        item = source.get(key)
+        if not item:
+            return "", ""
+        path, line = item
+        try:
+            path = os.path.relpath(path, out_dir)
+        except ValueError:
+            pass
+        return path, str(line)
+
+    strings_path = os.path.join(out_dir, "strings.tsv")
+    access_path = os.path.join(out_dir, "access.tsv")
+
+    with open(strings_path, "w", encoding="utf-8") as fh:
+        fh.write("index\tplaceholder\tplaintext\tdex\tcaller\tfile\tline\n")
+        for key in sorted(string_rows):
+            index, descriptor = key
+            label, caller = string_rows[key]
+            text = plaintext.get(key)
+            file_name, line = place(positions, key)
+            fh.write("\t".join([
+                str(index),
+                f"<STR:{index:04X}>",
+                clean(text) if text is not None else "",
+                label,
+                caller,
+                file_name,
+                line,
+            ]) + "\n")
+
+    with open(access_path, "w", encoding="utf-8") as fh:
+        fh.write("index\tdex\tcaller\tfile\tline\n")
+        for key in sorted(access_rows):
+            index, descriptor = key
+            label, caller = access_rows[key]
+            file_name, line = place(access_positions, key)
+            fh.write("\t".join([
+                str(index), label, caller, file_name, line,
+            ]) + "\n")
+
+    report.maps = {"strings": strings_path, "access": access_path}
+
+
+def _write_jadx_project(out_dir: str, written: list[tuple[str, bytes]],
+                        report: Report) -> None:
+    """Write a jadx-gui project that opens the extracted DEX files."""
+    if not written:
+        return
+    name = os.path.basename(os.path.normpath(out_dir))
+    path = os.path.join(out_dir, name + ".jadx")
+    project = {
+        "projectVersion": 2,
+        "files": [filename for filename, _data in written],
+        "treeExpansionsV2": [],
+        "codeData": {"comments": [], "renames": []},
+        "openTabs": [],
+        "enableLiveReload": False,
+        "searchHistory": [],
+        "searchResourcesFilter": "$TEXT",
+        "searchResourcesSizeLimit": 0,
+        "pluginOptions": {},
+    }
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(project, fh, indent=2)
+            fh.write("\n")
+    except OSError:
+        return
+    report.maps["jadx"] = path
 
 
 def unprotect(apk_path: str, out_dir: str | None = None, *,
@@ -245,7 +297,8 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
               verbose: bool = False, base_apk: str | None = None,
               extra_apks: list[str] | None = None,
               table_header: bytes | None = None,
-              string_header: bytes | None = None) -> Report:
+              string_header: bytes | None = None,
+              progress=None) -> Report:
     context_apk = base_apk or apk_path
     name = os.path.basename(apk_path)
     if out_dir is None:
@@ -253,12 +306,14 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
     os.makedirs(out_dir, exist_ok=True)
 
     report = Report(apk=os.path.abspath(apk_path), out_dir=os.path.abspath(out_dir))
+    say = progress or (lambda _message: None)
     blobs = {}
     for source in [apk_path] + [
         path for path in (extra_apks or []) if path != apk_path
     ]:
         blobs.update(apk.assets(source))
     report.assets = {asset: len(blob) for asset, blob in blobs.items()}
+    say(f"assets: {len(blobs)}")
     if not blobs:
         report.error = "no large assets found"
         return report
@@ -271,6 +326,7 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
         report.key_source = "explicit"
     else:
         if derive is True or derive == "auto":
+            say("deriving container header")
             try:
                 derived = derive_mod.derive_header(
                     apk_path, blobs, base_apk=context_apk
@@ -304,7 +360,8 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
     candidates = []
     seen_hashes: set[str] = set()
 
-    def add_plain(asset_name: str, offset: int, plain: bytes) -> None:
+    def add_plain(asset_name: str, offset: int, plain: bytes,
+                  visibility: str = "decrypted") -> None:
         dex_offsets = dex.find(plain)
         if not dex_offsets:
             return
@@ -331,9 +388,11 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
                 "details": details,
                 "first": first,
                 "marker": dex.multidex_name(first),
+                "visibility": visibility,
             })
 
     if header_bytes is not None:
+        say(f"scanning {len(blobs)} asset(s) for container frames")
         for asset_name, blob in sorted(blobs.items()):
             for offset in container.find_frames(blob, header_bytes):
                 try:
@@ -379,27 +438,26 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
                 plain = container._decompress(plain, 4, declared)
             add_plain(asset_name, offset, plain)
 
-    if not candidates and (poly_frames or header_bytes is None):
-        # The 17.x payloads may be metadata/inner envelopes rather than raw
-        # DEX.  Fall back to the APK's plaintext classes*.dex so the run still
-        # produces the code that is already present in the package.
-        try:
-            with zipfile.ZipFile(context_apk) as zf:
-                plain_names = sorted(
-                    (name for name in zf.namelist()
-                     if re.fullmatch(r"classes[0-9]*\.dex", name)),
-                    key=lambda name: (len(name), name),
-                )
-                for plain_name in plain_names:
-                    add_plain(plain_name, 0, zf.read(plain_name))
-            if candidates:
-                report.warnings.append(
-                    "no protected container DEX found; extracted plaintext "
-                    "classes*.dex"
-                )
-        except (OSError, zipfile.BadZipFile) as exc:
-            report.warnings.append(f"plaintext DEX fallback failed: {exc}")
+    recovered = len(candidates) > 0
+    try:
+        with zipfile.ZipFile(context_apk) as zf:
+            plain_names = sorted(
+                (name for name in zf.namelist()
+                 if re.fullmatch(r"classes[0-9]*\.dex", name)),
+                key=lambda name: (len(name), name),
+            )
+            for plain_name in plain_names:
+                add_plain(plain_name, 0, zf.read(plain_name),
+                          visibility="public")
+        if not recovered:
+            report.warnings.append(
+                "no protected container DEX found; extracted public "
+                "classes*.dex"
+            )
+    except (OSError, zipfile.BadZipFile) as exc:
+        report.warnings.append(f"public DEX collection failed: {exc}")
 
+    say(f"container DEX candidates: {len(candidates)}")
     app_pkg = apk.manifest_package(context_apk)
     flags, _ = _classify(candidates, app_pkg)
 
@@ -407,12 +465,17 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
     written: list[tuple[str, bytes]] = []
     for index, item in enumerate(candidates):
         kind = item["kind"]
-        base = kind if kind.startswith("classes") else f"{kind}_{index}"
+        if item.get("visibility") == "public":
+            stem = os.path.splitext(os.path.basename(item["asset"]))[0]
+            base = f"public_{stem}"
+        else:
+            base = f"decrypted_{kind}"
         filename = f"{base}.dex"
         while filename in used_names:
             filename = f"{base}_{index}.dex"
         used_names.add(filename)
 
+        say(f"writing {filename}")
         output = os.path.join(out_dir, filename)
         with open(output, "wb") as fh:
             fh.write(item["fixed"])
@@ -428,10 +491,8 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
             sha256=hashlib.sha256(item["fixed"]).hexdigest(),
             first_class=item["first"],
             is_app=flags[index],
+            visibility=item.get("visibility", "decrypted"),
         ))
-
-    if not reconstruct and written:
-        _write_default_maps(context_apk, out_dir, written, report)
 
     headers = None
     if table_header is not None and string_header is not None:
@@ -444,48 +505,49 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
         except ValueError as exc:
             headers = None
             report.warnings.append(f"string derivation failed: {exc}")
+
+    plaintext: dict[tuple[int, str], str] = {}
     if headers:
-        _write_plain_strings(context_apk, blobs, written, out_dir,
-                             headers, report)
+        say("decrypting string table")
+        plaintext = _collect_plain_strings(
+            context_apk, blobs, written, headers, report
+        )
 
     if jadx:
+        say(f"jadx: decompiling {len(report.dexes)} DEX")
         for item in report.dexes:
+            say(f"jadx: {os.path.basename(item.path)}")
             try:
                 _jadx(item.path, out_dir)
             except FileNotFoundError:
                 report.warnings.append("jadx not found")
                 break
 
-    if reconstruct:
-        if jadx:
-            try:
-                patterns = stub_mod.find_patterns(context_apk)
-                counts = reconstruct_mod.annotate_tree(
-                    out_dir, os.path.join(out_dir, "reconstructed"), patterns
-                )
-                report.maps = {
-                    "strings": os.path.join(
-                        out_dir, "reconstructed", "strings.tsv"
-                    ),
-                    "access": os.path.join(
-                        out_dir, "reconstructed", "access.tsv"
-                    ),
-                }
-                found = ", ".join(
-                    f"{cls}.{method}"
-                    for cls, method in patterns.get("strings", [])
-                ) or "legacy"
-                report.warnings.append(
-                    "reconstructed index ids: "
-                    f"{counts['strings']} strings, {counts['access']} access "
-                    f"(decryptor: {found})"
-                )
-            except OSError as exc:
-                report.warnings.append(f"reconstruction failed: {exc}")
-        else:
-            report.warnings.append(
-                "reconstruction requires jadx sources (use --jadx)"
+    positions: dict = {}
+    access_positions: dict = {}
+    if written:
+        say("annotating Java sources")
+        try:
+            patterns = stub_mod.find_patterns(context_apk)
+            counts, positions, access_positions = reconstruct_mod.annotate_tree(
+                out_dir, patterns, plaintext
             )
+            if counts["strings"] or counts["access"]:
+                report.warnings.append(
+                    "annotated Java: "
+                    f"{counts['strings']} literals resolved, "
+                    f"{counts['unresolved']} unresolved, "
+                    f"{counts['access']} access sites"
+                )
+        except OSError as exc:
+            report.warnings.append(f"source annotation failed: {exc}")
+
+    if written:
+        say("writing maps and jadx project")
+        _write_default_maps(context_apk, out_dir, written, report,
+                            plaintext, positions, access_positions)
+        if jadx:
+            _write_jadx_project(out_dir, written, report)
 
     report.ok = bool(report.dexes)
     return report
@@ -498,7 +560,8 @@ def unprotect_all(target: str, out_dir: str | None = None, *,
                   max_ct: int | None = None,
                   verbose: bool = False,
                   table_header: bytes | None = None,
-                  string_header: bytes | None = None) -> list[Report]:
+                  string_header: bytes | None = None,
+                  progress=None) -> list[Report]:
     """Unprotect one APK or a split set (directory / .apks / .xapk / .apkm).
 
     All APKs in the set are scanned together: the protected container may live
@@ -525,4 +588,5 @@ def unprotect_all(target: str, out_dir: str | None = None, *,
         extra_apks=extras,
         table_header=table_header,
         string_header=string_header,
+        progress=progress,
     )]
