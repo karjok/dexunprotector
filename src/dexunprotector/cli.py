@@ -63,6 +63,10 @@ def main(argv=None):
     parser.add_argument("--serial", help="adb device serial")
     parser.add_argument("-o", "--out", default=None, help="output directory")
     parser.add_argument("--header", help="44-byte header as 88 hex chars")
+    parser.add_argument("--table-header", metavar="HEX",
+                        help="44-byte resource-table header (hex)")
+    parser.add_argument("--string-header", metavar="HEX",
+                        help="66-byte string-table header (hex)")
     parser.add_argument("--keys", default=None, help="custom key database JSON")
     parser.add_argument("--max-ct", type=int, default=None,
                         help="maximum ciphertext bytes per container frame")
@@ -83,6 +87,22 @@ def main(argv=None):
                         help="run built-in self-tests")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
+
+    def _hex_header(value, size, label):
+        if value is None:
+            return None
+        try:
+            raw = bytes.fromhex(value)
+        except ValueError:
+            parser.error(f"{label} is not hex")
+        if len(raw) != size:
+            parser.error(f"{label} must be {size} bytes ({size * 2} hex chars)")
+        return raw
+
+    table_header = _hex_header(args.table_header, 44, "--table-header")
+    string_header = _hex_header(args.string_header, 66, "--string-header")
+    if (table_header is None) != (string_header is None):
+        parser.error("--table-header and --string-header must be used together")
 
     ui = Printer(
         color=False if args.no_color else None,
@@ -178,6 +198,8 @@ def main(argv=None):
                 reconstruct=args.reconstruct,
                 max_ct=args.max_ct,
                 verbose=args.verbose,
+                table_header=table_header,
+                string_header=string_header,
             )
             if not report.assets and not args.verbose:
                 continue
@@ -224,6 +246,8 @@ def main(argv=None):
                 reconstruct=args.reconstruct,
                 max_ct=args.max_ct,
                 verbose=args.verbose,
+                table_header=table_header,
+                string_header=string_header,
             )
         except Exception as exc:
             ui.error(f"{target}: {exc}")

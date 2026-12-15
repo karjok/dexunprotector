@@ -6,4 +6,4 @@ from .runtime import CaptureResult, CapturedKey, capture, save_keys
 __all__ = ["CaptureResult", "CapturedKey", "DexFile", "Report", "capture",
            "derive_header", "pull_package", "save_keys", "unprotect",
            "unprotect_all"]
-__version__ = "1.8.0"
+__version__ = "1.9.0"

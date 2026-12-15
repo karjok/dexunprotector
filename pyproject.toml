@@ -1,6 +1,6 @@
 [project]
 name = "dexunprotector"
-version = "1.8.0"
+version = "1.9.0"
 description = "Offline DEX extractor for DexProtector-protected APKs"
 readme = "README.md"
 requires-python = ">=3.10"

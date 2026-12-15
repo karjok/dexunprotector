@@ -64,7 +64,9 @@ It is intended for security researchers, reverse engineers, and application team
 
 - **Usually automatic index maps.** A direct DEX call-site scan writes `strings.tsv` and `access.tsv` next to extracted DEX files when the stub patterns can be discovered from the plaintext stub.
 - **jadx integration.** `--jadx` decompiles every extracted DEX. `--reconstruct` additionally annotates jadx sources with searchable string and Hide-Access index placeholders and writes `reconstructed/` maps with file and line information.
-- **Index maps, not deobfuscation.** The maps expose encoded indices and candidate interpretations for later resolution against the string pool and access mapping.
+- **Static string decryption for the profiled 17.x build.** When the build is recognised, the tool decrypts the per-build string table from the protected asset and writes `strings_plain.tsv` (`index`, `dex`, caller, plaintext). Entries are AES-128-CTR with a counter bound to the Java hash of the calling class, followed by a fixed byte shuffle. No device is involved.
+- **Explicit string headers for other builds.** `--table-header` (44 bytes) and `--string-header` (66 bytes) run the same string pipeline on any build whose two PRF headers are known; the table format and ciphers are build-independent.
+- **Index maps as a fallback.** When the string layer cannot be derived, `strings.tsv` still exposes encoded indices and candidate interpretations for later resolution against the string pool and access mapping.
 
 ### Interfaces and operations
 
@@ -521,7 +523,7 @@ report = unprotect(
 paths = pull_package("com.example.app", serial="SERIAL", dest="out/_apk")
 ```
 
-`unprotect()` accepts `header=`, `keys_path=`, `derive=`, `jadx=`, `reconstruct=`, `max_ct=`, `verbose=`, `base_apk=`, and `extra_apks=`. `header` accepts a 44-byte `bytes` value or an 88-character hex string. `derive` accepts `True` for strict derivation, `False` to disable it, or `"auto"` (the default). The function never prints; it returns a `Report` and records warnings in `report.warnings`. `report.error` is set for conditions such as no matching assets or a strict derivation miss.
+`unprotect()` accepts `header=`, `keys_path=`, `derive=`, `jadx=`, `reconstruct=`, `max_ct=`, `verbose=`, `base_apk=`, `extra_apks=`, `table_header=`, and `string_header=`. `header` accepts a 44-byte `bytes` value or an 88-character hex string. `derive` accepts `True` for strict derivation, `False` to disable it, or `"auto"` (the default). The function never prints; it returns a `Report` and records warnings in `report.warnings`. `report.error` is set for conditions such as no matching assets or a strict derivation miss.
 
 `unprotect_all()` returns a list containing one `Report` for an APK or split set, or an empty list when no APK is found. It sets `base_apk` and `extra_apks` for split sets; these parameters are available on `unprotect()` for manual orchestration. `pull_package()` returns the local paths it pulled. When using the API for reconstruction, pass both `jadx=True` and `reconstruct=True`.
 
@@ -560,6 +562,8 @@ For a batch of targets, the CLI exits `0` if any target produced DEX. Inspect th
 | `apk ...` | One or more APK files, split directories, `.apks`/`.xapk`/`.apkm` bundles, or installed package names. | Required for extraction; not used with `--capture`, `--selftest`, or `--version` |
 | `-o, --out DIR` | Root directory for extracted files. | `dexunprotector_out` |
 | `--header HEX` | Explicit 44-byte header as 88 hex characters. Bypasses derivation and the key database. | None |
+| `--table-header HEX` | Explicit 44-byte resource-table header for the static string layer. Requires `--string-header`. | None |
+| `--string-header HEX` | Explicit 66-byte string-table header for the static string layer. Requires `--table-header`. | None |
 | `--derive` | Force strict offline derivation; a miss is fatal. | Off (automatic derivation is the default) |
 | `--no-derive` | Disable offline derivation. | Off |
 | `--keys PATH` | Read this key database instead of the bundled and per-user databases. Also used as the destination for captured keys. | Bundled + per-user databases |
@@ -631,6 +635,18 @@ An entry may provide an advanced `poly_frames` list instead of a single `header`
 Capture persists entries to the selected database and skips an entry with the same header and asset digest. The `header` is decryption key material: do not commit a populated key database, share captured headers, or place secrets in a public repository. `--keys` replaces both the bundled and per-user databases; it does not merge them. Apart from the key database and the environment variables above, there is no project configuration file.
 
 ## Practical examples
+
+### Recover string literals
+
+When the build is recognised, the static extraction already writes `strings_plain.tsv` with the decrypted literals. For another build whose two PRF headers are known, supply them explicitly; the container header still comes from `--derive` or `--header`:
+
+```bash
+dexunprotector app.apk -o out \
+  --table-header <88 hex chars> \
+  --string-header <132 hex chars>
+```
+
+The plaintext map has four columns: `index`, `dex`, `caller`, `plaintext`. Control characters are escaped, so the file is valid UTF-8.
 
 ### Triage an APK without a key
 

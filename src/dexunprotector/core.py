@@ -11,6 +11,7 @@ from . import derive as derive_mod
 from . import dexmap as dexmap_mod
 from . import reconstruct as reconstruct_mod
 from . import stub as stub_mod
+from . import strings as strings_mod
 
 HEADER_LEN = 44
 
@@ -161,13 +162,90 @@ def _write_default_maps(context_apk: str, out_dir: str,
     report.maps = {"strings": strings_path, "access": access_path}
 
 
+def _write_plain_strings(context_apk: str, blobs: dict[str, bytes],
+                         written: list[tuple[str, bytes]], out_dir: str,
+                         headers: dict, report: Report) -> None:
+    """Decrypt the 17.x string table and write ``strings_plain.tsv``."""
+    asset = None
+    wanted = headers.get("asset_sha256")
+    if wanted:
+        for blob in blobs.values():
+            if hashlib.sha256(blob).hexdigest() == wanted:
+                asset = blob
+                break
+    else:
+        for blob in blobs.values():
+            if strings_mod.table_entries(blob, headers["table"]) is not None:
+                asset = blob
+                break
+    if asset is None:
+        return
+    entries = strings_mod.table_entries(asset, headers["table"])
+    if entries is None:
+        report.warnings.append("protected asset: resource table not recognised")
+        return
+    found = strings_mod.find_string_table(asset, entries, headers["string"])
+    if found is None:
+        report.warnings.append("protected asset: string table not recognised")
+        return
+    _offset, _length, payload, items = found
+
+    try:
+        patterns = stub_mod.find_descriptors(context_apk)
+    except (OSError, ValueError, IndexError):
+        patterns = {"strings": [], "access": []}
+    if not patterns.get("strings"):
+        return
+
+    rows: dict[tuple[int, str, str], str] = {}
+    for filename, data in written:
+        try:
+            sites = list(strings_mod.call_sites(data, patterns, filename))
+        except (struct.error, ValueError, IndexError):
+            continue
+        for index, descriptor, label in sites:
+            if index >= len(items):
+                continue
+            dotted = descriptor[1:-1].replace("/", ".") \
+                if descriptor.startswith("L") else descriptor
+            try:
+                text = strings_mod.decrypt_entry(
+                    payload, items[index], index, dotted, headers["string"]
+                )
+            except (IndexError, ValueError, UnicodeError):
+                continue
+            rows[(index, descriptor, label)] = text
+
+    def clean(value: str) -> str:
+        out = []
+        for char in value:
+            code = ord(char)
+            if char in "\\\t\n\r" or code < 0x20 or code == 0x7F:
+                out.append(char.encode("unicode_escape").decode("ascii"))
+            else:
+                out.append(char)
+        return "".join(out)
+
+    path = os.path.join(out_dir, "strings_plain.tsv")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("index\tdex\tcaller\tplaintext\n")
+        for key in sorted(rows):
+            index, descriptor, label = key
+            fh.write("\t".join(
+                [str(index), label, descriptor, clean(rows[key])]
+            ) + "\n")
+    report.maps["strings_plain"] = path
+
+
 def unprotect(apk_path: str, out_dir: str | None = None, *,
               header=None, keys_path: str | None = None,
               derive: bool | str = "auto",
               jadx: bool = False, reconstruct: bool = False,
               max_ct: int | None = None,
               verbose: bool = False, base_apk: str | None = None,
-              extra_apks: list[str] | None = None) -> Report:
+              extra_apks: list[str] | None = None,
+              table_header: bytes | None = None,
+              string_header: bytes | None = None) -> Report:
     context_apk = base_apk or apk_path
     name = os.path.basename(apk_path)
     if out_dir is None:
@@ -355,6 +433,21 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
     if not reconstruct and written:
         _write_default_maps(context_apk, out_dir, written, report)
 
+    headers = None
+    if table_header is not None and string_header is not None:
+        headers = {"table": table_header, "string": string_header}
+    elif written and report.key_source == "derived":
+        try:
+            headers = derive_mod.derive_string_headers(
+                apk_path, blobs, base_apk=context_apk
+            )
+        except ValueError as exc:
+            headers = None
+            report.warnings.append(f"string derivation failed: {exc}")
+    if headers:
+        _write_plain_strings(context_apk, blobs, written, out_dir,
+                             headers, report)
+
     if jadx:
         for item in report.dexes:
             try:
@@ -403,7 +496,9 @@ def unprotect_all(target: str, out_dir: str | None = None, *,
                   derive: bool | str = "auto",
                   jadx: bool = False, reconstruct: bool = False,
                   max_ct: int | None = None,
-                  verbose: bool = False) -> list[Report]:
+                  verbose: bool = False,
+                  table_header: bytes | None = None,
+                  string_header: bytes | None = None) -> list[Report]:
     """Unprotect one APK or a split set (directory / .apks / .xapk / .apkm).
 
     All APKs in the set are scanned together: the protected container may live
@@ -428,4 +523,6 @@ def unprotect_all(target: str, out_dir: str | None = None, *,
         verbose=verbose,
         base_apk=base,
         extra_apks=extras,
+        table_header=table_header,
+        string_header=string_header,
     )]

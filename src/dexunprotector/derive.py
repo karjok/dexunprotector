@@ -59,6 +59,12 @@ _EXPECTED_L1_B2 = bytes.fromhex(
 
 _PIN_RECORD_INDEX = 3
 
+# 17.x string layer: the ladder continues past the resource-5 header and the
+# final levels feed the resource table and the string table.
+_PROFILE2_L2_LABEL = 0xF9A939C6FCAE9717
+_PROFILE2_L3_LABEL = 0xE196DE1BC97AB57A
+_PROFILE2_TABLE_LABEL = 0x5D4E7CCFF0335568
+
 # Second supported profile (17.x ChaCha20-Poly1305 build).  The pin/self-hash
 # stage collapses to a constant pre-L1 seed; the loader then mixes in the
 # 32-byte provider key before running the L1/L2 PRF ladder.
@@ -314,3 +320,43 @@ def derive_header(apk_path: str, blobs: dict[str, bytes],
     stream_key = _hmac(b2, b"\x01")
     key_block = _dp_decrypt(stream_key, asset[:0x30])
     return key_block[:32] + asset[0x30:0x3C]
+
+
+def derive_string_headers(apk_path: str, blobs: dict[str, bytes],
+                          base_apk: str | None = None) -> dict | None:
+    """Return the 17.x string-layer headers for a recognised build.
+
+    The result contains the 44-byte resource-table header, the 66-byte
+    string-table header and the SHA-256 of the container asset.  ``None``
+    means the APK is not the profiled 17.x build; a recognised build with the
+    wrong certificate raises :class:`ValueError`.
+    """
+    context = base_apk or apk_path
+    asset_sha = None
+    for blob in blobs.values():
+        digest = hashlib.sha256(blob).hexdigest()
+        if digest == _PROFILE2_ASSET_SHA256:
+            asset_sha = digest
+            break
+    if asset_sha is None:
+        return None
+
+    cert = apk.signer_cert_der(context)
+    if cert is None:
+        raise ValueError("no APK signing certificate found")
+    cert_sha = hashlib.sha256(cert).hexdigest()
+    if cert_sha != _PROFILE2_CERT_SHA256:
+        raise ValueError(
+            "signing certificate does not match the derivation profile: "
+            + cert_sha
+        )
+
+    seed = _mix(_PROFILE2_PRE_SEED, _PROFILE2_LOADER_KEY)
+    l1 = _prf(seed, _L1)
+    l2 = _prf(l1[:32], _PROFILE2_L2_LABEL)
+    l3 = _prf(l2[:32], _PROFILE2_L3_LABEL)
+    return {
+        "asset_sha256": asset_sha,
+        "table": _prf(_PROFILE2_PRE_SEED, _PROFILE2_TABLE_LABEL, 44),
+        "string": _prf_no_label(l3[32:64], 66),
+    }
