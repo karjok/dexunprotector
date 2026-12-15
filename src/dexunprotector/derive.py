@@ -322,41 +322,54 @@ def derive_header(apk_path: str, blobs: dict[str, bytes],
     return key_block[:32] + asset[0x30:0x3C]
 
 
+_PROFILE2_STRING = {
+    "asset_sha256": _PROFILE2_ASSET_SHA256,
+    "cert_sha256": _PROFILE2_CERT_SHA256,
+    "pre_seed": _PROFILE2_PRE_SEED,
+    "loader_key": _PROFILE2_LOADER_KEY,
+    "labels": (_L1, _PROFILE2_L2_LABEL, _PROFILE2_L3_LABEL),
+    "table_label": _PROFILE2_TABLE_LABEL,
+}
+
+# Add one entry per build profile whose string-layer headers are known.
+_STRING_PROFILES = (_PROFILE2_STRING,)
+
+
 def derive_string_headers(apk_path: str, blobs: dict[str, bytes],
                           base_apk: str | None = None) -> dict | None:
-    """Return the 17.x string-layer headers for a recognised build.
+    """Return the string-layer headers for a recognised build.
 
     The result contains the 44-byte resource-table header, the 66-byte
     string-table header and the SHA-256 of the container asset.  ``None``
-    means the APK is not the profiled 17.x build; a recognised build with the
-    wrong certificate raises :class:`ValueError`.
+    means no profile matched; a matched profile with the wrong certificate
+    raises :class:`ValueError`.  Adding a build profile only requires an entry
+    in ``_STRING_PROFILES`` with its pre-seed, loader key and PRF labels.
     """
     context = base_apk or apk_path
-    asset_sha = None
-    for blob in blobs.values():
-        digest = hashlib.sha256(blob).hexdigest()
-        if digest == _PROFILE2_ASSET_SHA256:
-            asset_sha = digest
-            break
-    if asset_sha is None:
+    digests = {hashlib.sha256(blob).hexdigest() for blob in blobs.values()}
+    profile = next(
+        (item for item in _STRING_PROFILES if item["asset_sha256"] in digests),
+        None,
+    )
+    if profile is None:
         return None
 
     cert = apk.signer_cert_der(context)
     if cert is None:
         raise ValueError("no APK signing certificate found")
     cert_sha = hashlib.sha256(cert).hexdigest()
-    if cert_sha != _PROFILE2_CERT_SHA256:
+    if cert_sha != profile["cert_sha256"]:
         raise ValueError(
             "signing certificate does not match the derivation profile: "
             + cert_sha
         )
 
-    seed = _mix(_PROFILE2_PRE_SEED, _PROFILE2_LOADER_KEY)
-    l1 = _prf(seed, _L1)
-    l2 = _prf(l1[:32], _PROFILE2_L2_LABEL)
-    l3 = _prf(l2[:32], _PROFILE2_L3_LABEL)
+    seed = _mix(profile["pre_seed"], profile["loader_key"])
+    l1 = _prf(seed, profile["labels"][0])
+    l2 = _prf(l1[:32], profile["labels"][1])
+    l3 = _prf(l2[:32], profile["labels"][2])
     return {
-        "asset_sha256": asset_sha,
-        "table": _prf(_PROFILE2_PRE_SEED, _PROFILE2_TABLE_LABEL, 44),
+        "asset_sha256": profile["asset_sha256"],
+        "table": _prf(profile["pre_seed"], profile["table_label"], 44),
         "string": _prf_no_label(l3[32:64], 66),
     }
