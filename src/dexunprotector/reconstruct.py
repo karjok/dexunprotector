@@ -201,7 +201,8 @@ def annotate_tree(root: str, patterns: dict | None = None,
     patterns = patterns or {}
     string_pairs = patterns.get("strings") or []
     access_pairs = patterns.get("access") or []
-    generic = not string_pairs and not access_pairs
+    generic_strings = not string_pairs
+    generic_access = not access_pairs
 
     string_positions: dict[tuple[int, str], tuple[str, int]] = {}
     access_positions: dict[tuple[int, str], tuple[str, int]] = {}
@@ -248,7 +249,7 @@ def annotate_tree(root: str, patterns: dict | None = None,
                 unresolved += 1
                 return f'"{literal}" /* id: {holder} */'
 
-            if generic:
+            if generic_strings:
                 text = _GENERIC_STRING_RE.sub(replace_string, text)
             else:
                 for class_name, method in string_pairs:
@@ -256,7 +257,7 @@ def annotate_tree(root: str, patterns: dict | None = None,
                         replace_string, text
                     )
 
-            if generic:
+            if generic_access:
                 def replace_generic_access(match: re.Match) -> str:
                     index = int(match.group(1))
                     line = text.count("\n", 0, match.start()) + 1
