@@ -471,6 +471,12 @@ Runtime capture requires an arm64-v8a device with a root shell and `perf_event_p
 dexunprotector app.apk --jadx -o out
 ```
 
+<p align="center">
+  <img src="assets/decrypted-comparison-jadx.gif" width="100%" alt="Comparing the public and decrypted DEX in jadx-gui">
+</p>
+
+<p align="center"><sub>Public and decrypted DEX opened together in jadx-gui, with the recovered literals substituted at the call sites.</sub></p>
+
 Annotation is automatic. A resolved literal becomes a real Java string with the original encrypted token and string ID in a trailing comment; an unresolved literal keeps its original code and gets an ID comment. Illustrative annotations:
 
 ```text
