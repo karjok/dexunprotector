@@ -1,20 +1,23 @@
-"""Static recovery of DexProtector 17.x string literals.
+"""Static recovery of DexProtector string literals.
 
-Every byte needed for this module comes from the shipped APK:
+Two shipped table layouts are implemented:
 
-1. the protected asset (``assets.dat`` and friends) ends with an encrypted
-   resource table: ``[ciphertext][16-byte tag][u8 ciphertext_length]``;
-2. one of the table entries is the encrypted string table
-   (``u32 count`` at ``payload+0x80`` followed by ULEB128 lengths and
-   ciphertext);
-3. each ``s()`` call site passes a token that decodes to an index; the
-   plaintext is AES-128-CTR over the entry with a counter word derived from
-   the Java hash of the calling class name, followed by a per-byte shuffle.
+* **17.x resource table.**  Every byte comes from the protected asset
+  (``assets.dat`` and friends), which ends with an encrypted resource table:
+  ``[ciphertext][16-byte tag][u8 ciphertext_length]``.  One table entry is the
+  encrypted string table (``u32 count`` at ``payload+0x80`` followed by
+  ULEB128 lengths and ciphertext).  Each ``s()`` call site passes a token that
+  decodes to an index; the plaintext is AES-128-CTR over the entry with a
+  counter word derived from the Java hash of the calling class name, followed
+  by a per-byte shuffle.
+* **Classic ``se.dat``.**  The table stores ``u32 count`` at ``0xA0`` and
+  ULEB128 length-prefixed entries at ``0xA4``.  Entries are AES-128-CTR with a
+  counter built from an L3-derived key blob and the Java hash of the caller,
+  followed by a different byte transform.  The text is Java modified UTF-8.
 
-The header material (table header and per-build string header) is build
-specific and is supplied by :mod:`dexunprotector.derive`; this module only
-implements the format and the ciphers, so it works for any build whose header
-derivation is known.
+The header material and key blob are build-specific and supplied by
+:mod:`dexunprotector.derive`; this module only implements the formats and the
+ciphers, so it works for any build whose derivation is known.
 """
 
 from __future__ import annotations
@@ -33,11 +36,16 @@ __all__ = [
     "parse_payload",
     "decrypt_entry",
     "decode_literal",
+    "decode_mutf8",
+    "classic_entries",
+    "classic_decrypt_entry",
 ]
 
 _PAYLOAD_COUNT_OFFSET = 0x80
 _PAYLOAD_DATA_OFFSET = 0x84
 _TAG_LEN = 16
+_CLASSIC_COUNT_OFFSET = 0xA0
+_CLASSIC_DATA_OFFSET = 0xA4
 
 
 def uleb(buf: bytes, pos: int = 0) -> tuple[int, int]:
@@ -256,6 +264,88 @@ def decode_literal(raw: bytes) -> str:
             out.append(text[index])
         index += 1
     return "".join(out)
+
+
+def decode_mutf8(raw: bytes) -> str:
+    """Decode Java modified UTF-8 while preserving lone surrogates.
+
+    Unlike :func:`decode_literal`, an unpaired UTF-16 surrogate is kept as a
+    surrogate code point so callers can escape it instead of silently losing
+    data.  This matters for the classic table, which contains raw binary
+    constants encoded as Java strings (for example DER certificates).
+    """
+    raw = raw.replace(b"\xC0\x80", b"\x00")
+    try:
+        text = raw.decode("utf-8", "surrogatepass")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", "replace")
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        code = ord(text[index])
+        if 0xD800 <= code <= 0xDBFF and index + 1 < len(text):
+            low = ord(text[index + 1])
+            if 0xDC00 <= low <= 0xDFFF:
+                out.append(chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)))
+                index += 2
+                continue
+        out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
+def classic_entries(asset: bytes) -> list[bytes]:
+    """Parse the classic ``se.dat`` table into ciphertext entries.
+
+    Layout: ``[0x00:0x20]`` integrity tag, ``[0x20:0xA0]`` build data,
+    ``u32 entry_count`` at ``0xA0``, then ``entry_count`` ULEB128 lengths and
+    ciphertexts starting at ``0xA4``.
+    """
+    if len(asset) < _CLASSIC_DATA_OFFSET:
+        raise ValueError("classic string table is truncated")
+    count = struct.unpack_from("<I", asset, _CLASSIC_COUNT_OFFSET)[0]
+    if not 1 <= count <= 1_000_000:
+        raise ValueError("classic string table has an invalid entry count")
+    data = asset[_CLASSIC_DATA_OFFSET:]
+    entries: list[bytes] = []
+    pos = 0
+    for _ in range(count):
+        length, pos = uleb(data, pos)
+        if pos + length > len(data):
+            raise ValueError("classic string entry runs past the table")
+        entries.append(data[pos:pos + length])
+        pos += length
+    if pos != len(data):
+        raise ValueError("classic string table has trailing data")
+    return entries
+
+
+def classic_decrypt_entry(ciphertext: bytes, index: int, class_name: str,
+                          key: bytes, a: int, b: int) -> str:
+    """Decrypt one classic ``se.dat`` entry for a call site.
+
+    The counter is ``a(4) | b(2) | index(4) | java_hash(class)(4) | 0x0100``
+    (all little-endian); AES-128-CTR is followed by the classic byte
+    transform ``((byte ^ 0xB0) + 0x8D) ^ 0xC4``.
+    """
+    if len(key) != 16:
+        raise ValueError("classic string key must be 16 bytes")
+    counter = (
+        (a & 0xFFFFFFFF).to_bytes(4, "little")
+        + (b & 0xFFFF).to_bytes(2, "little")
+        + (index & 0xFFFFFFFF).to_bytes(4, "little")
+        + (java_hash(class_name) & 0xFFFFFFFF).to_bytes(4, "little")
+        + b"\x00\x01"
+    )
+    aes = AES.new(key, AES.MODE_ECB)
+    value = int.from_bytes(counter, "big")
+    raw = bytearray()
+    for offset in range(0, len(ciphertext), 16):
+        stream = aes.encrypt(value.to_bytes(16, "big"))
+        value = (value + 1) & ((1 << 128) - 1)
+        raw += bytes(x ^ y for x, y in zip(ciphertext[offset:offset + 16], stream))
+    plain = bytes((((byte ^ 0xB0) + 0x8D) & 0xFF) ^ 0xC4 for byte in raw)
+    return decode_mutf8(plain)
 
 
 def _entry_stream(header: bytes, index: int, class_hash: int, length: int) -> bytes:

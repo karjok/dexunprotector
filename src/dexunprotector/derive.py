@@ -248,6 +248,28 @@ def selftest() -> bool:
         return False
 
 
+def _profile1_seed(context: str, cert: bytes) -> bytes:
+    """Recompute the full Profile 1 pre-L1 seed from the base APK."""
+    try:
+        with zipfile.ZipFile(context) as zf:
+            classes_dex = zf.read("classes.dex")
+    except (KeyError, OSError, zipfile.BadZipFile) as exc:
+        raise ValueError(
+            f"cannot read classes.dex from the base APK: {exc}"
+        ) from exc
+
+    cert_key = hashlib.sha256(hashlib.sha256(cert).digest()).digest()
+    seed = _mix(_hmac(_X_KEY, _X_CONST), _PIN_BLOB)
+
+    pin_record = _PIN_BLOB[_PIN_RECORD_INDEX * 0x28:
+                          (_PIN_RECORD_INDEX + 1) * 0x28]
+    seed = _mix(seed, _dp_decrypt(cert_key, pin_record))
+
+    seed = _mix(seed, classes_dex[:0x400])
+    seed = _mix(seed, _dp_decrypt(_CORE_HASH, _CORE_KEY_BLOCK))
+    return _mix(seed, _java_key())
+
+
 def derive_header(apk_path: str, blobs: dict[str, bytes],
                   base_apk: str | None = None) -> bytes | None:
     """Return the 44-byte container header for a recognised profile.
@@ -291,23 +313,7 @@ def derive_header(apk_path: str, blobs: dict[str, bytes],
             + cert_sha
         )
 
-    try:
-        with zipfile.ZipFile(context) as zf:
-            classes_dex = zf.read("classes.dex")
-    except (KeyError, OSError, zipfile.BadZipFile) as exc:
-        raise ValueError(f"cannot read classes.dex from the base APK: {exc}") from exc
-
-    cert_key = hashlib.sha256(hashlib.sha256(cert).digest()).digest()
-
-    seed = _mix(_hmac(_X_KEY, _X_CONST), _PIN_BLOB)
-
-    pin_record = _PIN_BLOB[_PIN_RECORD_INDEX * 0x28:
-                          (_PIN_RECORD_INDEX + 1) * 0x28]
-    seed = _mix(seed, _dp_decrypt(cert_key, pin_record))
-
-    seed = _mix(seed, classes_dex[:0x400])
-    seed = _mix(seed, _dp_decrypt(_CORE_HASH, _CORE_KEY_BLOCK))
-    seed = _mix(seed, _java_key())
+    seed = _profile1_seed(context, cert)
 
     l1 = _prf(seed, _L1)
     b1, b2 = l1[:32], l1[32:64]
@@ -373,3 +379,80 @@ def derive_string_headers(apk_path: str, blobs: dict[str, bytes],
         "table": _prf(profile["pre_seed"], profile["table_label"], 44),
         "string": _prf_no_label(l3[32:64], 66),
     }
+
+
+def derive_string_profile(apk_path: str, blobs: dict[str, bytes],
+                          base_apk: str | None = None) -> dict | None:
+    """Return the string-layer profile for a recognised build.
+
+    Two layouts are supported:
+
+    ``aead``
+        The 17.x resource/string tables.  The result carries the 44-byte
+        resource-table header and the 66-byte string-table header.
+    ``classic``
+        The ``se.dat`` table.  The result carries the AES-128 key plus the
+        two counter words ``a`` and ``b`` derived from the same L3 seed.
+
+    ``None`` means no profile matched.  A matched profile with the wrong
+    certificate or a failed seed check raises :class:`ValueError`.
+    """
+    context = base_apk or apk_path
+    digests = {hashlib.sha256(blob).hexdigest() for blob in blobs.values()}
+
+    cert = None
+    cert_sha = None
+
+    def certificate_sha() -> str:
+        nonlocal cert, cert_sha
+        if cert is None:
+            cert = apk.signer_cert_der(context)
+            if cert is None:
+                raise ValueError("no APK signing certificate found")
+            cert_sha = hashlib.sha256(cert).hexdigest()
+        return cert_sha
+
+    if _PROFILE2_ASSET_SHA256 in digests:
+        if certificate_sha() != _PROFILE2_CERT_SHA256:
+            raise ValueError(
+                "signing certificate does not match the derivation profile: "
+                + cert_sha
+            )
+        seed = _mix(_PROFILE2_PRE_SEED, _PROFILE2_LOADER_KEY)
+        l1 = _prf(seed, _L1)
+        l2 = _prf(l1[:32], _PROFILE2_L2_LABEL)
+        l3 = _prf(l2[:32], _PROFILE2_L3_LABEL)
+        return {
+            "kind": "aead",
+            "asset_sha256": _PROFILE2_ASSET_SHA256,
+            "table": _prf(_PROFILE2_PRE_SEED, _PROFILE2_TABLE_LABEL, 44),
+            "string": _prf_no_label(l3[32:64], 66),
+        }
+
+    if PROFILE_ASSET_SHA256 in digests:
+        if certificate_sha() != PROFILE_CERT_SHA256:
+            raise ValueError(
+                "signing certificate does not match the derivation profile: "
+                + cert_sha
+            )
+        seed = _profile1_seed(context, cert)
+        l1 = _prf(seed, _L1)
+        if l1[:32] != _EXPECTED_L1_B1 or l1[32:64] != _EXPECTED_L1_B2:
+            raise ValueError(
+                "derivation profile matched the asset but the core seed chain "
+                "did not verify (unsupported build)"
+            )
+        l2 = _prf(l1[:32], _PROFILE2_L2_LABEL)
+        l3 = _prf(l2[:32], _PROFILE2_L3_LABEL)
+        block1 = hmac.new(l3[32:64], b"\x01", hashlib.sha256).digest()
+        block2 = hmac.new(l3[32:64], b"\x02", hashlib.sha256).digest()
+        blob = block1 + block2[:6]
+        return {
+            "kind": "classic",
+            "asset_sha256": PROFILE_ASSET_SHA256,
+            "key": blob[:16],
+            "a": int.from_bytes(blob[16:20], "little"),
+            "b": int.from_bytes(blob[20:22], "little"),
+        }
+
+    return None

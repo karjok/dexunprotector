@@ -120,33 +120,9 @@ def _jadx(path: str, out_dir: str) -> str:
 
 def _collect_plain_strings(context_apk: str, blobs: dict[str, bytes],
                           written: list[tuple[str, bytes]],
-                          headers: dict, report: Report
+                          profile: dict, report: Report
                           ) -> dict[tuple[int, str], str]:
     """Decrypt every reachable literal from the static string table."""
-    asset = None
-    wanted = headers.get("asset_sha256")
-    if wanted:
-        for blob in blobs.values():
-            if hashlib.sha256(blob).hexdigest() == wanted:
-                asset = blob
-                break
-    else:
-        for blob in blobs.values():
-            if strings_mod.table_entries(blob, headers["table"]) is not None:
-                asset = blob
-                break
-    if asset is None:
-        return {}
-    entries = strings_mod.table_entries(asset, headers["table"])
-    if entries is None:
-        report.warnings.append("protected asset: resource table not recognised")
-        return {}
-    found = strings_mod.find_string_table(asset, entries, headers["string"])
-    if found is None:
-        report.warnings.append("protected asset: string table not recognised")
-        return {}
-    _offset, _length, payload, items = found
-
     try:
         patterns = stub_mod.find_descriptors(context_apk)
     except (OSError, ValueError, IndexError):
@@ -155,6 +131,68 @@ def _collect_plain_strings(context_apk: str, blobs: dict[str, bytes],
         return {}
 
     plaintext: dict[tuple[int, str], str] = {}
+
+    if profile.get("kind") == "classic":
+        entries = None
+        for blob in blobs.values():
+            try:
+                entries = strings_mod.classic_entries(blob)
+            except (struct.error, ValueError):
+                continue
+            break
+        if entries is None:
+            report.warnings.append(
+                "protected asset: classic string table not recognised"
+            )
+            return {}
+        for filename, data in written:
+            try:
+                sites = strings_mod.call_sites(data, patterns, filename)
+            except (struct.error, ValueError, IndexError):
+                continue
+            for index, descriptor, _label in sites:
+                if index <= 0 or index >= len(entries) \
+                        or (index, descriptor) in plaintext:
+                    continue
+                dotted = descriptor[1:-1].replace("/", ".") \
+                    if descriptor.startswith("L") else descriptor
+                try:
+                    plaintext[(index, descriptor)] = (
+                        strings_mod.classic_decrypt_entry(
+                            entries[index], index, dotted,
+                            profile["key"], profile["a"], profile["b"],
+                        )
+                    )
+                except (IndexError, ValueError, UnicodeError):
+                    continue
+        return plaintext
+
+    asset = None
+    wanted = profile.get("asset_sha256")
+    if wanted:
+        for blob in blobs.values():
+            if hashlib.sha256(blob).hexdigest() == wanted:
+                asset = blob
+                break
+    else:
+        for blob in blobs.values():
+            if strings_mod.table_entries(blob, profile["table"]) is not None:
+                asset = blob
+                break
+    if asset is None:
+        report.warnings.append("protected asset: string table asset not found")
+        return {}
+
+    entries = strings_mod.table_entries(asset, profile["table"])
+    if entries is None:
+        report.warnings.append("protected asset: resource table not recognised")
+        return {}
+    found = strings_mod.find_string_table(asset, entries, profile["string"])
+    if found is None:
+        report.warnings.append("protected asset: string table not recognised")
+        return {}
+    _offset, _length, payload, items = found
+
     for filename, data in written:
         try:
             sites = strings_mod.call_sites(data, patterns, filename)
@@ -167,7 +205,7 @@ def _collect_plain_strings(context_apk: str, blobs: dict[str, bytes],
                 if descriptor.startswith("L") else descriptor
             try:
                 plaintext[(index, descriptor)] = strings_mod.decrypt_entry(
-                    payload, items[index], index, dotted, headers["string"]
+                    payload, items[index], index, dotted, profile["string"]
                 )
             except (IndexError, ValueError, UnicodeError):
                 continue
@@ -201,7 +239,8 @@ def _write_default_maps(context_apk: str, out_dir: str,
             _literal, _c16, _c15, _i15, i32, label, caller = value
             index = int(i32, 16)
             descriptor = caller.split("->", 1)[0]
-            string_rows.setdefault((index, descriptor), (label, caller))
+            string_rows.setdefault((index, descriptor),
+                                   (label, caller, _literal))
         for key, value in access.items():
             label, caller = value
             descriptor = caller.split("->", 1)[0]
@@ -211,8 +250,18 @@ def _write_default_maps(context_apk: str, out_dir: str,
         out = []
         for char in value:
             code = ord(char)
-            if char in "\\\t\n\r" or code < 0x20 or code == 0x7F:
-                out.append(char.encode("unicode_escape").decode("ascii"))
+            if char == "\\":
+                out.append("\\\\")
+            elif char == "\t":
+                out.append("\\t")
+            elif char == "\n":
+                out.append("\\n")
+            elif char == "\r":
+                out.append("\\r")
+            elif code < 0x20 or 0x7F <= code <= 0x9F:
+                out.append(f"\\x{code:02x}")
+            elif 0xD800 <= code <= 0xDFFF:
+                out.append(f"\\u{code:04x}")
             else:
                 out.append(char)
         return "".join(out)
@@ -232,16 +281,19 @@ def _write_default_maps(context_apk: str, out_dir: str,
     access_path = os.path.join(out_dir, "access.tsv")
 
     with open(strings_path, "w", encoding="utf-8") as fh:
-        fh.write("index\tplaceholder\tplaintext\tdex\tcaller\tfile\tline\n")
+        fh.write(
+            "index\tplaceholder\tplaintext\toriginal\tdex\tcaller\tfile\tline\n"
+        )
         for key in sorted(string_rows):
             index, descriptor = key
-            label, caller = string_rows[key]
+            label, caller, original = string_rows[key]
             text = plaintext.get(key)
             file_name, line = place(positions, key)
             fh.write("\t".join([
                 str(index),
                 f"<STR:{index:04X}>",
                 clean(text) if text is not None else "",
+                reconstruct_mod.source_literal(original),
                 label,
                 caller,
                 file_name,
@@ -268,10 +320,14 @@ def _write_jadx_project(out_dir: str, written: list[tuple[str, bytes]],
         return
     name = os.path.basename(os.path.normpath(out_dir))
     path = os.path.join(out_dir, name + ".jadx")
+    files = [filename for filename, _data in written]
     project = {
         "projectVersion": 2,
-        "files": [filename for filename, _data in written],
-        "treeExpansionsV2": [],
+        "files": files,
+        "treeExpansionsV2": (
+            ["t:Inputs", "t:Inputs/Files"]
+            + [f"t:Inputs/Files/{filename}" for filename in files]
+        ),
         "codeData": {"comments": [], "renames": []},
         "openTabs": [],
         "enableLiveReload": False,
@@ -494,23 +550,27 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
             visibility=item.get("visibility", "decrypted"),
         ))
 
-    headers = None
+    string_profile = None
     if table_header is not None and string_header is not None:
-        headers = {"table": table_header, "string": string_header}
+        string_profile = {
+            "kind": "aead",
+            "table": table_header,
+            "string": string_header,
+        }
     elif written and report.key_source == "derived":
         try:
-            headers = derive_mod.derive_string_headers(
+            string_profile = derive_mod.derive_string_profile(
                 apk_path, blobs, base_apk=context_apk
             )
         except ValueError as exc:
-            headers = None
+            string_profile = None
             report.warnings.append(f"string derivation failed: {exc}")
 
     plaintext: dict[tuple[int, str], str] = {}
-    if headers:
+    if string_profile:
         say("decrypting string table")
         plaintext = _collect_plain_strings(
-            context_apk, blobs, written, headers, report
+            context_apk, blobs, written, string_profile, report
         )
 
     if jadx:

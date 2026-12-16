@@ -63,11 +63,11 @@ It is intended for security researchers, reverse engineers, and application team
 
 ### Analysis hand-off
 
-- **Consolidated maps at the app root.** `strings.tsv` and `access.tsv` are written in the app output folder. `strings.tsv` has `index`, `placeholder`, `plaintext`, `dex`, `caller`, `file`, and `line`; `access.tsv` has `index`, `dex`, `caller`, `file`, and `line`. The `file` and `line` columns are filled when jadx sources exist.
-- **Static string decryption for the profiled 17.x build.** When the build is recognised, the tool decrypts the per-build string table from the protected asset. Entries are AES-128-CTR with a counter bound to the Java hash of the calling class, followed by a fixed byte shuffle. No device is involved.
-- **Explicit string headers for compatible builds.** `--table-header` (44 bytes) and `--string-header` (66 bytes) run the same 17.x-format string pipeline on any build whose two PRF headers are known. A build that changed the table layout or cipher needs a new profile; the header override alone is not enough.
-- **Automatic jadx annotation.** `--jadx` decompiles every extracted DEX (public and decrypted) and rewrites the sources so resolved literals appear as real Java strings, with the original placeholder kept as a trailing comment (for example `"text" /* <STR:0001> */`). Unresolved literals keep the placeholder; no separate pass or manual mapping is needed.
-- **jadx-gui project.** With `--jadx`, the tool also writes `<app>.jadx`, a jadx-gui project that opens both the public and decrypted DEX in one window.
+- **Consolidated maps at the app root.** `strings.tsv` and `access.tsv` are written in the app output folder. `strings.tsv` has `index`, `placeholder`, `plaintext`, `original`, `dex`, `caller`, `file`, and `line`; `access.tsv` has `index`, `dex`, `caller`, `file`, and `line`. The `file` and `line` columns are filled when jadx sources exist.
+- **Static string decryption for supported builds.** The profiled 17.x resource-table build and the classic `se.dat` build are decrypted statically. The 17.x table uses AES-128-CTR keyed by the Java hash of the calling class, followed by a byte shuffle. The classic table uses an L3-derived AES-128 key, the same caller-class hash, and a different byte transform. No device is involved.
+- **Explicit string headers for compatible 17.x builds.** `--table-header` (44 bytes) and `--string-header` (66 bytes) run the same 17.x-format string pipeline on any build whose two PRF headers are known. A build that changed the table layout or cipher needs a new profile; the header override alone is not enough.
+- **Automatic jadx annotation.** `--jadx` decompiles every extracted DEX (public and decrypted) and rewrites the sources so resolved literals appear as real Java strings, with the original encrypted literal and string ID kept in a trailing comment (for example `"text" /* original: "\u0001"; id: <STR:0001> */`). Unresolved literals keep their original code and an ID comment; no separate pass or manual mapping is needed.
+- **jadx-gui project.** With `--jadx`, the tool also writes `<app>.jadx`, a jadx-gui project that opens both the public and decrypted DEX in one window and expands the `Inputs → Files` tree so each DEX is visible as its own entry.
 - **Progress feedback.** Long steps print status lines (asset scan, DEX writes, string table, each jadx input, annotation, maps); `-q` suppresses them.
 - **Index maps as a fallback.** When the string layer cannot be derived, `strings.tsv` still exposes the encoded index and caller for later resolution, and the `plaintext` column stays empty.
 
@@ -81,9 +81,9 @@ It is intended for security researchers, reverse engineers, and application team
 
 ## Scope and limitations
 
-- **Two static container-header profiles.** Automatic offline derivation works only for the exact build profiles compiled into this release. The static string layer is narrower still: one 17.x profile is compiled in, and other builds keep encoded indices unless their table format and headers are analyzed. A new protection build typically requires a new profile, a database entry, a known header, or runtime capture.
+- **Two static container-header profiles.** Automatic offline derivation works only for the exact build profiles compiled into this release. The static string layer is still profile-driven: the 17.x resource-table build and the classic `se.dat` build are supported, and other builds keep encoded indices unless their table format and headers are analyzed. A new protection build typically requires a new profile, a database entry, a known header, or runtime capture.
 - **Code extraction, not full unpacking.** The tool recovers DEX and, for supported builds, the string table. It does not decrypt APK resources, arbitrary protected assets, or native code. It does not remove RASP, anti-debug, anti-tamper, or integrity checks.
-- **String and Hide-Access layers are only partly resolved.** For the profiled 17.x build the string table is decrypted and substituted into jadx sources. Other builds still carry encoded string indices, and Hide-Access calls remain indices everywhere. The maps make those calls traceable; they do not resolve Hide-Access targets.
+- **String and Hide-Access layers are only partly resolved.** For the supported 17.x and classic builds the string tables are decrypted and substituted into jadx sources. Other builds still carry encoded string indices, and Hide-Access calls remain indices everywhere. The maps make those calls traceable; they do not resolve Hide-Access targets.
 - **Runtime capture is arm64-only.** It requires a rooted device, a compatible protector core, and `perf_event_paranoid` set to `1` or lower.
 - **AAB is not handled directly.** Convert an Android App Bundle to an `.apks` set with bundletool before extraction.
 - **Heuristic asset discovery.** Only files under `assets/` of at least 1 MiB and files with `.dat`, `.bin`, or `.mp3` extensions are considered. Containers stored under other names or below the asset threshold are not scanned.
@@ -209,7 +209,7 @@ flowchart LR
 
 ### Static derivation profiles
 
-Two container-header build profiles are compiled into this release. Both are selected by the SHA-256 of a container asset and verified against the APK signing certificate. The static string layer has a separate profile table and currently recognises the 17.x build only.
+Two container-header build profiles are compiled into this release. Both are selected by the SHA-256 of a container asset and verified against the APK signing certificate. The static string layer has a separate profile table and recognizes the 17.x resource-table build and the classic `se.dat` build.
 
 | Profile | Replayed chain |
 | --- | --- |
@@ -471,11 +471,11 @@ Runtime capture requires an arm64-v8a device with a root shell and `perf_event_p
 dexunprotector app.apk --jadx -o out
 ```
 
-Annotation is automatic. A resolved literal becomes a real Java string with the original placeholder in a trailing comment; an unresolved literal keeps the placeholder. Illustrative annotations:
+Annotation is automatic. A resolved literal becomes a real Java string with the original encrypted token and string ID in a trailing comment; an unresolved literal keeps its original code and gets an ID comment. Illustrative annotations:
 
 ```text
-ProtectedApp.s("\uf7dd")   ->  "Hello, world" /* <STR:F7DD> */
-ProtectedApp.s("ⰲ\u0001")  ->  "Other text" /* <STR:2C32:0001> */
+ProtectedApp.s("\uf7dd")   ->  "Hello, world" /* original: "\uf7dd"; id: <STR:F7DD> */
+ProtectedApp.s("ⰲ\u0001")  ->  "Other text" /* original: "\u2c32\u0001"; id: <STR:2C32:0001> */
 LibApp.a(5867, ...)        ->  LibApp.a(5867 /*HA*/, ...)
 ```
 
@@ -485,10 +485,10 @@ The DEX-level call-site scan runs on every extraction when the stub patterns are
 
 | File | Columns | Source |
 | --- | --- | --- |
-| `strings.tsv` | `index`, `placeholder`, `plaintext`, `dex`, `caller`, `file`, `line` | DEX instruction scan, plus jadx source positions |
+| `strings.tsv` | `index`, `placeholder`, `plaintext`, `original`, `dex`, `caller`, `file`, `line` | DEX instruction scan, plus jadx source positions |
 | `access.tsv` | `index`, `dex`, `caller`, `file`, `line` | DEX instruction scan, plus jadx source positions |
 
-`plaintext` is filled for resolved 17.x entries and empty otherwise. `file` and `line` are filled when jadx sources exist. The DEX files themselves are not modified by this stage. Hide-Access targets remain unresolved.
+`plaintext` is filled for entries resolved by a supported string profile (17.x resource table or classic `se.dat`) and empty otherwise. `file` and `line` are filled when jadx sources exist. The DEX files themselves are not modified by this stage. Hide-Access targets remain unresolved.
 
 ### Python API
 
@@ -637,7 +637,7 @@ Capture persists entries to the selected database and skips an entry with the sa
 
 ### Recover string literals
 
-For a recognised profile, static extraction decrypts the string table automatically and fills the `plaintext` column of `strings.tsv`; `--jadx` also substitutes the literals into the Java sources. For another compatible 17.x build whose two PRF headers are known, supply them explicitly. The container header still comes from `--derive`, `--header`, or the key database:
+For a recognised profile, static extraction decrypts the string table automatically and fills the `plaintext` column of `strings.tsv`; `--jadx` also substitutes the literals into the Java sources. This covers both supported layouts: the 17.x resource table and the classic `se.dat` table. For another compatible 17.x build whose two PRF headers are known, supply them explicitly. The container header still comes from `--derive`, `--header`, or the key database:
 
 ```bash
 dexunprotector app.apk -o out \
@@ -645,7 +645,7 @@ dexunprotector app.apk -o out \
   --string-header <132 hex chars>
 ```
 
-`strings.tsv` columns are `index`, `placeholder`, `plaintext`, `dex`, `caller`, `file`, and `line`. Control characters in `plaintext` are escaped, so the file is valid UTF-8. A build with a different table layout or cipher is not handled by the header override alone.
+`strings.tsv` columns are `index`, `placeholder`, `plaintext`, `original`, `dex`, `caller`, `file`, and `line`. `original` is the encrypted token as written in the DEX/Java source. Control characters in `plaintext` are escaped, so the file is valid UTF-8. A build with a different table layout or cipher is not handled by the header override alone.
 
 ### Triage an APK without a key
 

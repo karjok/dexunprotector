@@ -116,6 +116,33 @@ def _descriptor_of(path: str, root: str) -> str | None:
     return "L" + rel[:-5] + ";"
 
 
+def source_literal(text: str) -> str:
+    """Escape *text* so it is readable as a Java string literal body."""
+    out: list[str] = []
+    for char in text:
+        code = ord(char)
+        if char == "\\":
+            out.append("\\\\")
+        elif char == '"':
+            out.append('\\"')
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code > 0x7E or 0xD800 <= code <= 0xDFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def token_literal(units: list[int]) -> str:
+    """Return a canonical Java source form of a token's UTF-16 units."""
+    return source_literal("".join(chr(unit) for unit in units))
+
+
 def _java_literal(text: str) -> str:
     out: list[str] = []
     for char in text:
@@ -130,8 +157,14 @@ def _java_literal(text: str) -> str:
             out.append("\\r")
         elif char == "\t":
             out.append("\\t")
-        elif code < 0x20 or code == 0x7F:
+        elif code < 0x20 or code == 0x7F or 0xD800 <= code <= 0xDFFF:
             out.append(f"\\u{code:04x}")
+        elif code > 0xFFFF:
+            code -= 0x10000
+            out.append(
+                f"\\u{0xD800 + (code >> 10):04x}"
+                f"\\u{0xDC00 + (code & 0x3FF):04x}"
+            )
         else:
             out.append(char)
     return "".join(out)
@@ -200,14 +233,20 @@ def annotate_tree(root: str, patterns: dict | None = None,
                 holder = _placeholder(units)
                 line = text.count("\n", 0, match.start()) + 1
                 index = _token_index(units)
+                original = token_literal(units).replace("*/", "* /")
                 if index is not None:
+                    string_positions.setdefault(
+                        (index, descriptor), (path, line)
+                    )
                     value = plaintext.get((index, descriptor))
                     if value is not None:
                         resolved += 1
-                        string_positions[(index, descriptor)] = (path, line)
-                        return f'"{_java_literal(value)}" /* {holder} */'
+                        return (
+                            f'"{_java_literal(value)}" /* original: '
+                            f'"{original}"; id: {holder} */'
+                        )
                 unresolved += 1
-                return f'"{holder}"'
+                return f'"{literal}" /* id: {holder} */'
 
             for class_name, method in string_pairs:
                 text = _string_regex(class_name, method).sub(replace_string, text)
