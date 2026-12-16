@@ -14,12 +14,12 @@ def test_package_detection(tmp_path):
     assert not _looks_like_package(str(apk))
 
 
-def test_reconstruct_warns_when_jadx_is_missing(tmp_path, monkeypatch, capsys):
+def test_jadx_warns_when_jadx_is_missing(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.shutil, "which", lambda _name: None)
     with pytest.raises(SystemExit):
         cli.main([
             "--no-banner",
-            "--reconstruct",
+            "--jadx",
             str(tmp_path / "missing.apk"),
         ])
     assert "jadx not found on PATH" in capsys.readouterr().out

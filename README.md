@@ -87,7 +87,7 @@ It is intended for security researchers, reverse engineers, and application team
 - **Runtime capture is arm64-only.** It requires a rooted device, a compatible protector core, and `perf_event_paranoid` set to `1` or lower.
 - **AAB is not handled directly.** Convert an Android App Bundle to an `.apks` set with bundletool before extraction.
 - **Heuristic asset discovery.** Only files under `assets/` of at least 1 MiB and files with `.dat`, `.bin`, or `.mp3` extensions are considered. Containers stored under other names or below the asset threshold are not scanned.
-- **Build-specific class names.** The native string decryptor and Hide-Access class are discovered from the plaintext stub. Known builds have used `ProtectedApp.s`/`LibApp.a` and `ProtectedApplication.s`/`LibApplication.i`; other builds may use different names.
+- **Build-specific class names.** The native string decryptor and Hide-Access class are discovered from the plaintext stub by signature, not by name. Known builds have used `ProtectedApp.s`/`LibApp.a`, `ProtectedApplication.s`/`LibApplication.i`, and `ProtectedStarkVPN.s`/`LibStarkVPN.i`; other renamed stubs are handled the same way. When discovery returns nothing, annotation falls back to generic `Protected*.s` and `Lib*.a`/`Lib*.i` patterns.
 
 ## Architecture and workflow
 
@@ -269,7 +269,7 @@ Capture is never attempted by a normal static run. Use `--runtime` to allow it o
 
 | Capability | Requires | Notes |
 | --- | --- | --- |
-| Decompilation and annotation | `jadx` on `PATH` | `--jadx` produces sources, substitutes resolved literals, and writes a `.jadx` project. `--reconstruct` is a deprecated alias. Extraction still succeeds if jadx is absent, with a warning. |
+| Decompilation and annotation | `jadx` on `PATH` | `--jadx` produces sources, substitutes resolved literals, and writes a `.jadx` project. Extraction still succeeds if jadx is absent, with a warning. |
 | Installed package pull | `adb` and access to the APK path | Production app directories normally require `su`/root. The tool tries `su -c cat` and then `adb pull`. |
 | Runtime header capture | `adb`, root shell (`su`), arm64-v8a device, installed app, and `perf_event_paranoid` at `1` or lower | The device must run a protector core containing the expected ChaCha8 prologue. |
 | Rebuilding the capture helper | Android NDK | The repository ships a prebuilt arm64 helper. The NDK is only needed after changing `capture.c` or if the helper is missing. |
@@ -326,7 +326,7 @@ The examples in this README use `dexunprotector` directly and assume the command
 
 ### Optional analysis tools
 
-- Install **jadx** and make sure `jadx` is on `PATH` before using `--jadx` (or its deprecated alias `--reconstruct`).
+- Install **jadx** and make sure `jadx` is on `PATH` before using `--jadx`.
 - Install Android **platform-tools** and verify `adb devices` works before pulling installed packages or using runtime capture.
 - The prebuilt capture helper is already present at `src/dexunprotector/runtime/arm64-v8a/capture`. It only needs to be rebuilt after source changes or when using a different NDK toolchain.
 
@@ -479,7 +479,7 @@ ProtectedApp.s("ⰲ\u0001")  ->  "Other text" /* original: "\u2c32\u0001"; id: <
 LibApp.a(5867, ...)        ->  LibApp.a(5867 /*HA*/, ...)
 ```
 
-The class and method names are normally discovered from the plaintext stub. If discovery returns nothing, annotation falls back to the legacy `ProtectedApp.s`/`LibApp.a` names. The examples above reflect names used by known builds; a build may use different names. `--reconstruct` is a deprecated alias for `--jadx`.
+The class and method names are normally discovered from the plaintext stub. If discovery returns nothing, annotation falls back to generic `Protected*.s` and `Lib*.a`/`Lib*.i` patterns, so renamed stubs still work. The examples above reflect names used by known builds; a build may use different names.
 
 The DEX-level call-site scan runs on every extraction when the stub patterns are discoverable. Its output is consolidated in the app output root:
 
@@ -522,9 +522,9 @@ report = unprotect(
 paths = pull_package("com.example.app", serial="SERIAL", dest="out/_apk")
 ```
 
-`unprotect()` accepts `header=`, `keys_path=`, `derive=`, `jadx=`, `reconstruct=`, `max_ct=`, `verbose=`, `base_apk=`, `extra_apks=`, `table_header=`, `string_header=`, and `progress=`. `header` accepts a 44-byte `bytes` value or an 88-character hex string. `derive` accepts `True` for strict derivation, `False` to disable it, or `"auto"` (the default). `reconstruct=True` is accepted for compatibility; annotation is automatic when `jadx=True`. `progress` is an optional callable that receives status strings. The function never prints; it returns a `Report` and records warnings in `report.warnings`. `report.error` is set for conditions such as no matching assets or a strict derivation miss.
+`unprotect()` accepts `header=`, `keys_path=`, `derive=`, `jadx=`, `max_ct=`, `verbose=`, `base_apk=`, `extra_apks=`, `table_header=`, `string_header=`, and `progress=`. `header` accepts a 44-byte `bytes` value or an 88-character hex string. `derive` accepts `True` for strict derivation, `False` to disable it, or `"auto"` (the default). `progress` is an optional callable that receives status strings. The function never prints; it returns a `Report` and records warnings in `report.warnings`. `report.error` is set for conditions such as no matching assets or a strict derivation miss.
 
-`unprotect_all()` returns a list containing one `Report` for an APK or split set, or an empty list when no APK is found. It passes `base_apk` and `extra_apks` to `unprotect()` for split sets; these parameters are available on `unprotect()` for manual orchestration. `pull_package()` returns the local paths it pulled. When using the API for decompilation, pass `jadx=True`; `reconstruct=True` is not required.
+`unprotect_all()` returns a list containing one `Report` for an APK or split set, or an empty list when no APK is found. It passes `base_apk` and `extra_apks` to `unprotect()` for split sets; these parameters are available on `unprotect()` for manual orchestration. `pull_package()` returns the local paths it pulled. When using the API for decompilation, pass `jadx=True`.
 
 `capture()` is exported for scripted device capture and returns a `CaptureResult`; its `best` property selects the candidate that produced the most DEX frames. `save_keys()` merges captured keys into a database path.
 
@@ -568,7 +568,6 @@ For a batch of targets, the CLI exits `0` if any target produced DEX. Inspect th
 | `--keys PATH` | Read this key database instead of the bundled and per-user databases. Also used as the destination for captured keys. | Bundled + per-user databases |
 | `--max-ct N` | Maximum ciphertext bytes read per container frame. | Unbounded |
 | `--jadx` | Decompile every extracted DEX (public and decrypted), annotate resolved literals, and write a `<app>.jadx` project. | Off |
-| `--reconstruct` | Deprecated alias for `--jadx`; annotation is automatic. | Off |
 | `--capture PACKAGE` | Dedicated runtime capture; cannot be combined with positional targets, `--runtime`, `--header`, or derive flags. | None |
 | `--runtime` | Attempt runtime capture on a key miss for a protected target. | Off |
 | `--serial SERIAL` | `adb` device serial for pulls and capture. | `adb` default |

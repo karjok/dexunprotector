@@ -117,3 +117,17 @@ def test_annotate_lone_surrogate_plaintext(tmp_path):
     text = java.read_text(encoding="utf-8")
     assert ('"\\ud800x" /* original: "\\uf7dd"; '
             'id: <STR:F7DD> */') in text
+
+
+def test_generic_protected_and_lib_names(tmp_path):
+    src = tmp_path / "sources"
+    src.mkdir()
+    java = src / "C.java"
+    java.write_text(
+        'ProtectedStarkVPN.s("\\u0003"); LibStarkVPN.i(42, x);',
+        encoding="utf-8",
+    )
+    reconstruct.annotate_tree(str(tmp_path))
+    text = java.read_text(encoding="utf-8")
+    assert '"\\u0003" /* id: <STR:0003> */' in text
+    assert "LibStarkVPN.i(42 /*HA*/" in text

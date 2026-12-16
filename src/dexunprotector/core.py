@@ -120,11 +120,12 @@ def _jadx(path: str, out_dir: str) -> str:
 
 def _collect_plain_strings(context_apk: str, blobs: dict[str, bytes],
                           written: list[tuple[str, bytes]],
-                          profile: dict, report: Report
+                          profile: dict, report: Report,
+                          pattern_paths: list[str] | None = None
                           ) -> dict[tuple[int, str], str]:
     """Decrypt every reachable literal from the static string table."""
     try:
-        patterns = stub_mod.find_descriptors(context_apk)
+        patterns = stub_mod.find_descriptors(pattern_paths or context_apk)
     except (OSError, ValueError, IndexError):
         patterns = {"strings": [], "access": []}
     if not patterns.get("strings"):
@@ -216,13 +217,14 @@ def _write_default_maps(context_apk: str, out_dir: str,
                         written: list[tuple[str, bytes]], report: Report,
                         plaintext: dict[tuple[int, str], str] | None = None,
                         positions: dict | None = None,
-                        access_positions: dict | None = None) -> None:
+                        access_positions: dict | None = None,
+                        pattern_paths: list[str] | None = None) -> None:
     """Write consolidated ``strings.tsv`` / ``access.tsv`` at the app root."""
     plaintext = plaintext or {}
     positions = positions or {}
     access_positions = access_positions or {}
     try:
-        patterns = stub_mod.find_descriptors(context_apk)
+        patterns = stub_mod.find_descriptors(pattern_paths or context_apk)
     except (OSError, ValueError, IndexError):
         patterns = {"strings": [], "access": []}
     if not patterns.get("strings") and not patterns.get("access"):
@@ -348,7 +350,7 @@ def _write_jadx_project(out_dir: str, written: list[tuple[str, bytes]],
 def unprotect(apk_path: str, out_dir: str | None = None, *,
               header=None, keys_path: str | None = None,
               derive: bool | str = "auto",
-              jadx: bool = False, reconstruct: bool = False,
+              jadx: bool = False,
               max_ct: int | None = None,
               verbose: bool = False, base_apk: str | None = None,
               extra_apks: list[str] | None = None,
@@ -356,6 +358,9 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
               string_header: bytes | None = None,
               progress=None) -> Report:
     context_apk = base_apk or apk_path
+    pattern_paths = [context_apk] + [
+        path for path in (extra_apks or []) if path != context_apk
+    ]
     name = os.path.basename(apk_path)
     if out_dir is None:
         out_dir = os.path.join("dexunprotector_out", os.path.splitext(name)[0])
@@ -570,7 +575,8 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
     if string_profile:
         say("decrypting string table")
         plaintext = _collect_plain_strings(
-            context_apk, blobs, written, string_profile, report
+            context_apk, blobs, written, string_profile, report,
+            pattern_paths=pattern_paths,
         )
 
     if jadx:
@@ -588,7 +594,7 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
     if written:
         say("annotating Java sources")
         try:
-            patterns = stub_mod.find_patterns(context_apk)
+            patterns = stub_mod.find_patterns(pattern_paths)
             counts, positions, access_positions = reconstruct_mod.annotate_tree(
                 out_dir, patterns, plaintext
             )
@@ -605,7 +611,8 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
     if written:
         say("writing maps and jadx project")
         _write_default_maps(context_apk, out_dir, written, report,
-                            plaintext, positions, access_positions)
+                            plaintext, positions, access_positions,
+                            pattern_paths=pattern_paths)
         if jadx:
             _write_jadx_project(out_dir, written, report)
 
@@ -616,7 +623,7 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
 def unprotect_all(target: str, out_dir: str | None = None, *,
                   header=None, keys_path: str | None = None,
                   derive: bool | str = "auto",
-                  jadx: bool = False, reconstruct: bool = False,
+                  jadx: bool = False,
                   max_ct: int | None = None,
                   verbose: bool = False,
                   table_header: bytes | None = None,
@@ -641,7 +648,6 @@ def unprotect_all(target: str, out_dir: str | None = None, *,
         keys_path=keys_path,
         derive=derive,
         jadx=jadx,
-        reconstruct=reconstruct,
         max_ct=max_ct,
         verbose=verbose,
         base_apk=base,

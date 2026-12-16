@@ -119,25 +119,30 @@ def _class_data(data: bytes, offset: int):
     return read_methods(sizes[2]), read_methods(sizes[3])
 
 
-def find_descriptors(apk_path: str) -> dict[str, list[tuple[str, str]]]:
-    """Return full class descriptors for the string and Hide-Access methods."""
+def find_descriptors(apk_path) -> dict[str, list[tuple[str, str]]]:
+    """Return full class descriptors for the string and Hide-Access methods.
+
+    ``apk_path`` may be one APK or an iterable of APKs (for split sets).
+    """
+    paths = [apk_path] if isinstance(apk_path, str) else list(apk_path)
     string_calls: set[tuple[str, str]] = set()
     access_calls: set[tuple[str, str]] = set()
 
-    try:
-        with zipfile.ZipFile(apk_path) as zf:
-            names = sorted(
-                (name for name in zf.namelist()
-                 if name.endswith(".dex") and "/" not in name),
-                key=lambda name: (len(name), name),
-            )
-            for name in names:
-                data = zf.read(name)
-                if data[:4] != b"dex\n":
-                    continue
-                _scan(data, string_calls, access_calls)
-    except (OSError, zipfile.BadZipFile, ValueError, IndexError):
-        pass
+    for path in paths:
+        try:
+            with zipfile.ZipFile(path) as zf:
+                names = sorted(
+                    (name for name in zf.namelist()
+                     if name.endswith(".dex") and "/" not in name),
+                    key=lambda name: (len(name), name),
+                )
+                for name in names:
+                    data = zf.read(name)
+                    if data[:4] != b"dex\n":
+                        continue
+                    _scan(data, string_calls, access_calls)
+        except (OSError, zipfile.BadZipFile, ValueError, IndexError):
+            continue
 
     return {
         "strings": sorted(string_calls),
@@ -145,7 +150,7 @@ def find_descriptors(apk_path: str) -> dict[str, list[tuple[str, str]]]:
     }
 
 
-def find_patterns(apk_path: str) -> dict[str, list[tuple[str, str]]]:
+def find_patterns(apk_path) -> dict[str, list[tuple[str, str]]]:
     """Return simple ``(class, method)`` names for use in jadx sources."""
     descriptors = find_descriptors(apk_path)
     return {

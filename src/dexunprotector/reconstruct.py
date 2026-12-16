@@ -7,10 +7,12 @@ import re
 
 from . import stub
 
-_LEGACY = {
-    "strings": [("ProtectedApp", "s")],
-    "access": [("LibApp", "a")],
-}
+_GENERIC_STRING_RE = re.compile(
+    r'\bProtected[A-Za-z0-9_$]*\.s\("((?:[^"\\]|\\.)*)"\)'
+)
+_GENERIC_ACCESS_RE = re.compile(
+    r'\bLib[A-Za-z0-9_$]*\.(?:a|i)\((\d+)(?=[,)])'
+)
 
 _ESCAPES = {
     "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r",
@@ -189,19 +191,17 @@ def annotate_tree(root: str, patterns: dict | None = None,
     """Rewrite ``*.java`` under *root*.
 
     ``plaintext`` maps ``(token_index, caller_descriptor)`` to the decrypted
-    literal.  Resolved calls become ``"text" /* <STR:...> */``; unresolved
-    calls keep the index placeholder.  The function returns
+    literal.  Resolved calls become
+    ``"text" /* original: "<token>"; id: <STR:...> */``; unresolved calls keep
+    their original code and get an ID comment.  The function returns
     ``(counts, string_positions, access_positions)`` where the position maps
     are keyed by ``(index, descriptor)`` and ``(index, descriptor)``.
     """
     plaintext = plaintext or {}
-    patterns = patterns or _LEGACY
+    patterns = patterns or {}
     string_pairs = patterns.get("strings") or []
     access_pairs = patterns.get("access") or []
-    if not string_pairs and not access_pairs:
-        patterns = _LEGACY
-        string_pairs = patterns["strings"]
-        access_pairs = patterns["access"]
+    generic = not string_pairs and not access_pairs
 
     string_positions: dict[tuple[int, str], tuple[str, int]] = {}
     access_positions: dict[tuple[int, str], tuple[str, int]] = {}
@@ -248,20 +248,35 @@ def annotate_tree(root: str, patterns: dict | None = None,
                 unresolved += 1
                 return f'"{literal}" /* id: {holder} */'
 
-            for class_name, method in string_pairs:
-                text = _string_regex(class_name, method).sub(replace_string, text)
+            if generic:
+                text = _GENERIC_STRING_RE.sub(replace_string, text)
+            else:
+                for class_name, method in string_pairs:
+                    text = _string_regex(class_name, method).sub(
+                        replace_string, text
+                    )
 
-            for class_name, method in access_pairs:
-                def replace_access(match: re.Match,
-                                   class_name=class_name, method=method) -> str:
+            if generic:
+                def replace_generic_access(match: re.Match) -> str:
                     index = int(match.group(1))
                     line = text.count("\n", 0, match.start()) + 1
                     access_positions[(index, descriptor)] = (path, line)
-                    return f"{class_name}.{method}({index} /*HA*/"
+                    return match.group(0) + " /*HA*/"
 
-                text = _access_regex(class_name, method).sub(
-                    replace_access, text
-                )
+                text = _GENERIC_ACCESS_RE.sub(replace_generic_access, text)
+            else:
+                for class_name, method in access_pairs:
+                    def replace_access(match: re.Match,
+                                       class_name=class_name,
+                                       method=method) -> str:
+                        index = int(match.group(1))
+                        line = text.count("\n", 0, match.start()) + 1
+                        access_positions[(index, descriptor)] = (path, line)
+                        return f"{class_name}.{method}({index} /*HA*/"
+
+                    text = _access_regex(class_name, method).sub(
+                        replace_access, text
+                    )
 
             if text != original:
                 try:
