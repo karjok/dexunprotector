@@ -731,6 +731,7 @@ dexunprotector --capture com.example.app --serial "$SERIAL"
 | A new DexProtector build produces no key | The static profile and capture pattern are build-specific. | Add a profile, use a known header/key database entry, or update the capture pattern after analyzing the new core. |
 | `aarch64 clang not found in Android NDK` | The NDK installation is incomplete or the host toolchain directory is missing. | Install a complete NDK that includes `toolchains/llvm/prebuilt`. |
 | Java sources contain only placeholders | The jadx sources were not generated, the build's string profile did not match, or the discovered class/method names do not match the call sites. | Confirm jadx is on `PATH`; rerun with `--jadx`; check the `plaintext` column in `strings.tsv` and the descriptors returned by `dexunprotector.stub.find_descriptors()`. |
+| `plaintext` column is empty and Java strings keep their IDs | The container header was recovered, but the build's **string-table profile** is not compiled in. A runtime/header capture only unlocks the DEX container; it does not derive the string table key. | Add a string profile for the build, supply `--table-header`/`--string-header` for a compatible 17.x table, or capture the string decryptor separately. Run with `-v` to confirm the `no static string profile` warning. |
 
 ## Development and testing
 

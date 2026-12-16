@@ -562,7 +562,7 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
             "table": table_header,
             "string": string_header,
         }
-    elif written and report.key_source == "derived":
+    elif written and derive is not False:
         try:
             string_profile = derive_mod.derive_string_profile(
                 apk_path, blobs, base_apk=context_apk
@@ -577,6 +577,11 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
         plaintext = _collect_plain_strings(
             context_apk, blobs, written, string_profile, report,
             pattern_paths=pattern_paths,
+        )
+    elif written:
+        report.warnings.append(
+            "no static string profile for this build; "
+            "string calls remain indexed"
         )
 
     if jadx:
