@@ -14,6 +14,7 @@
 
 <p align="center">
   <a href="#overview">Overview</a> ·
+  <a href="#whats-new-in-20">What's New</a> ·
   <a href="#key-features">Features</a> ·
   <a href="#scope-and-limitations">Limitations</a> ·
   <a href="#architecture-and-workflow">Architecture</a> ·
@@ -37,6 +38,16 @@ DexProtector moves application bytecode out of plaintext `classes*.dex` files an
 The same pipeline handles split APK sets and `.apks`, `.xapk`, and `.apkm` bundles. Assets are collected across the whole set, while the signing certificate and plaintext stub context are taken from the base APK. Extracted DEX files are deduplicated, structurally validated, and checksum-repaired before being written.
 
 It is intended for security researchers, reverse engineers, and application teams analyzing their own builds. The Python extractor contains no network client and does not upload artifacts; device workflows use `adb`.
+
+## What's new in 2.0
+
+Version 2.0 promotes the generic offline extractor and automatic JADX reconstruction path into the default workflow. Compared with 1.x:
+
+- **Generic ARM64 native-core derivation.** APK-only discovery and emulation now derive container headers and string decryptors for the observed C1, C2, S, and classic S families without per-build asset hashes, certificates, class names, or fixed addresses. Legacy profile helpers remain for compatibility and self-tests.
+- **Broader static string recovery.** Native `s()` emulation, compatible 17.x resource tables (ChaCha20-Poly1305 and legacy layouts), and classic `se.dat` tables are covered. `strings.tsv` and `access.tsv` consolidate DEX call-site indexes, decrypted plaintext, original tokens, callers, and JADX file/line positions.
+- **Automatic JADX reconstruction.** `--jadx` substitutes resolved literals with original-token and ID comments, falls back to generic `Protected*.s` / `Lib*.a`/`Lib*.i` patterns, maps JADX-renamed, nested, and anonymous classes back to DEX descriptors (including package aliases), repairs existing placeholder annotations, and keeps access markers idempotent.
+- **Hardened detection and variant handling.** Protector marker checks distinguish DexProtector from unrelated asset packs, unprotected APKs get a clear warning, unsupported native ABIs fail explicitly, and generic native discovery covers updated message-toggle and key-block layouts.
+- **CLI and runtime fixes.** Improved progress, quiet, and verbose output; clean Ctrl+C exit (`130`); correct DEX modified-UTF-8 NUL token indexing; captured-key persistence that accepts list and object key databases; and explicit string headers preserved across `--runtime` retries.
 
 ## Key features
 
