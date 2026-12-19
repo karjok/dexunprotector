@@ -43,6 +43,7 @@ It is intended for security researchers, reverse engineers, and application team
 ### Key acquisition
 
 - **Offline native-core derivation.** The generic chain unpacks `libdexprotector.so`'s inner core with Unicorn, discovers the PRK/signature/resource/self-hash stages and dispatcher features from the shipped ARM64 code, executes key-9/bootstrap Dalvik mixers statically, and derives the container header and string decryptor from APK bytes alone. It covers the observed native-core families (C1, C2, S, and classic S) without per-build asset hashes, certificates, class names, or fixed addresses. Legacy profile helpers remain only for compatibility and self-tests. The default mode is automatic, with strict and disabled modes available.
+- **Protector marker probe.** Before extraction, the APK set is checked for `libdexprotector.so` and protected asset markers (`assets/se.dat`, `assets/classes.dex.dat`, observed classic asset names, or `assets/assets.dat` paired with a DEX containing a `dexprotector` marker). An APK without markers still emits its plaintext public DEX, receives the always-visible warning `no DexProtector artifacts found; APK is not protected by DexProtector`, and is reported as unprotected.
 - **Fingerprint key database.** Entries can be matched by asset SHA-256, signer certificate SHA-256, or APK SHA-256. The bundled database and the per-user database are merged for normal runs.
 - **Explicit header input.** A known 44-byte key/nonce header can be supplied as 88 hex characters, bypassing derivation and database lookup.
 - **Opt-in runtime capture.** On a rooted arm64 device, a small native helper locates the live ChaCha8 decryptor, captures the key and nonce with a hardware breakpoint, and validates the result against the pulled APK before saving it.
@@ -84,6 +85,7 @@ It is intended for security researchers, reverse engineers, and application team
 - **Native-core family coverage.** Generic offline derivation covers the observed C1, C2, S, and classic S families (neutral labels A, B, C, E, F, G, H) using APK bytes only. A new native-core family with changed stage patterns needs generic discovery extensions in `native_chain.py`, a database entry, a known header, or runtime capture.
 - **Code extraction, not full unpacking.** The tool recovers DEX and, for the observed families, the string table. It does not decrypt APK resources, arbitrary protected assets, or native code. It does not remove RASP, anti-debug, anti-tamper, or integrity checks.
 - **String and Hide-Access layers.** For the observed families the string tables are decrypted and substituted into jadx sources. Hide-Access calls remain indices everywhere. The maps make those calls traceable; they do not resolve Hide-Access targets.
+- **Static native-core emulation is arm64-only.** The outer/inner ARM64 emulation and generic native discovery require an arm64-v8a `libdexprotector.so`. ARM32 (`armeabi-v7a`), x86, and other ABI-only protected builds are reported as unsupported.
 - **Runtime capture is arm64-only.** It requires a rooted device, a compatible protector core, and `perf_event_paranoid` set to `1` or lower.
 - **AAB is not handled directly.** Convert an Android App Bundle to an `.apks` set with bundletool before extraction.
 - **Heuristic asset discovery.** Only files under `assets/` of at least 1 MiB and files with `.dat`, `.bin`, or `.mp3` extensions are considered. Containers stored under other names or below the asset threshold are not scanned.
@@ -387,7 +389,7 @@ For a quiet run that keeps the data table and summary:
 dexunprotector app.apk -o out --quiet
 ```
 
-Add `-v` to see warnings such as a failed static derivation, a missing key, or an individual frame that could not be decrypted. Warnings are not shown by default.
+Add `-v` to see all extraction warnings such as a failed static derivation, a missing key, or an individual frame that could not be decrypted. General warnings are hidden by default; the unprotected-APK marker warning is always shown.
 
 ### Key resolution modes
 
@@ -562,6 +564,7 @@ paths = pull_package("com.example.app", serial="SERIAL", dest="out/_apk")
 | `0` | At least one target produced extracted DEX, a key-only capture succeeded, or the self-test passed. |
 | `1` | No target produced DEX, a capture or validation failed, or the self-test failed. |
 | `2` | Invalid command-line usage. |
+| `130` | Interrupted by the user (Ctrl+C). |
 
 For a batch of targets, the CLI exits `0` if any target produced DEX. Inspect the per-target tables and use `-v` when some targets are expected to fail.
 
@@ -667,7 +670,7 @@ Use `--no-derive` when you want to see what is recoverable before investing in k
 dexunprotector sample.apk --no-derive -v -o triage
 ```
 
-If the APK contains plaintext `classes*.dex` files, they are emitted as `public_*.dex` and the warning `no key for this APK; protected container not decrypted` explains the limit. If no candidate assets are found, the run reports `no large assets found`. This is a safe first pass: it never launches the app.
+If the APK contains plaintext `classes*.dex` files, they are emitted as `public_*.dex` and the warning `no key for this APK; protected container not decrypted` explains the limit. If the APK also lacks DexProtector markers, the always-visible warning `no DexProtector artifacts found; APK is not protected by DexProtector` is shown. If no candidate assets are found, the run reports `no large assets found`. This is a safe first pass: it never launches the app.
 
 ### Verify that a build is supported offline
 
@@ -710,6 +713,7 @@ dexunprotector --capture com.example.app --serial "$SERIAL"
 | Symptom | Cause | Solution |
 | --- | --- | --- |
 | `no key for this APK; protected container not decrypted` | No explicit header, native derivation failed, and no key database entry matched. | Run with `-v` to confirm, then provide `--header`, add a key database entry, or use `--runtime` on an authorized rooted device. |
+| `no DexProtector artifacts found; APK is not protected by DexProtector` | The APK set has no `libdexprotector.so` and no known protected asset markers. | This is an unprotected APK; the tool emits its plaintext `classes*.dex` as `public_*.dex` and skips protected-container recovery. |
 | `no key: no derivation profile for this APK` | `--derive` was requested but the generic native derivation failed for this APK. | Remove `--derive` to allow the key database and public DEX output, supply a header/database entry, or inspect `-v` for the native discovery failure. |
 | `no large assets found` | No `assets/` entry is at least 1 MiB and no `.dat`, `.bin`, or `.mp3` entry exists. | Verify the target is an APK and inspect its ZIP entries. Files stored under other names are outside the scan rules. |
 | `no DEX found in the container` | The header does not belong to this build, the frame encoding is unsupported, or the asset is damaged. | Verify the header, try another key database entry, and run with `-v` to inspect per-frame warnings. |
@@ -765,6 +769,7 @@ The tests are offline and use synthetic APK/ZIP files, known ChaCha8 and derivat
 - Static string-table framing, per-call decryption, and byte shuffle.
 - Classic `se.dat` table parsing, AES-128-CTR decryption, and modified UTF-8 handling.
 - Synthetic native helper tests: AEAD payloads without a zero block, Dalvik static byte-array execution, and native PRF helpers.
+- Protector marker probing and the always-visible unprotected-APK warning.
 - jadx source annotation and generic class/method patterns.
 - CLI package detection and UI formatting.
 

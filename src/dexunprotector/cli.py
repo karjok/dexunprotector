@@ -41,7 +41,7 @@ def _package_and_apk(target):
     return package, base
 
 
-def main(argv=None):
+def _main(argv=None):
     parser = argparse.ArgumentParser(prog="dexunprotector")
     parser.add_argument("apk", nargs="*",
                         help="APK file, split-APK directory, "
@@ -303,6 +303,14 @@ def main(argv=None):
 
     ui.summary(reports, time.monotonic() - started)
     return 0 if any(report.ok for report in reports) else 1
+
+
+def main(argv=None):
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        print("\n[!] interrupted by user", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

@@ -394,6 +394,8 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
 
     report = Report(apk=os.path.abspath(apk_path), out_dir=os.path.abspath(out_dir))
     say = progress or (lambda _message: None)
+    if not apk.protector_markers(pattern_paths):
+        report.warnings.append(apk.NO_PROTECTOR_WARNING)
     blobs = {}
     for source in [apk_path] + [
         path for path in (extra_apks or []) if path != apk_path

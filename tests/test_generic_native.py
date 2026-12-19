@@ -137,3 +137,16 @@ def test_native_prf_helpers_match_reference():
     assert native_chain._prf_blocks(seed, None, 66) == derive._prf_no_label(
         seed, 66
     )
+
+
+def test_unpack_outer_core_rejects_arm32(tmp_path):
+    import pytest
+    from dexunprotector import native
+
+    data = bytearray(64)
+    data[:4] = b"\x7fELF"
+    data[4] = 1
+    data[5] = 1
+    data[18:20] = (40).to_bytes(2, "little")
+    with pytest.raises(ValueError, match="armeabi-v7a.*only ELF64 AArch64"):
+        native.unpack_outer_core(bytes(data))

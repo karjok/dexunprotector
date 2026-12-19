@@ -118,8 +118,12 @@ class Printer:
             print()
         self._reports += 1
         self.heading(f"Target  {os.path.basename(report.apk)}")
+        forced = [warning for warning in report.warnings
+                  if warning.startswith("no DexProtector artifacts found")]
         if report.error:
             self.error(report.error)
+            for warning in forced:
+                self.warn(warning)
             return
         if report.key_source:
             self.kv("Key", report.key_source)
@@ -147,8 +151,12 @@ class Printer:
             self.warn("no DEX found in the container")
         for label, path in report.maps.items():
             self.kv("Map", f"{label}: {path}")
+        for warning in forced:
+            self.warn(warning)
         if verbose:
             for warning in report.warnings:
+                if warning in forced:
+                    continue
                 self.warn(warning)
 
     def rule(self):

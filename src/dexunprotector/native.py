@@ -312,6 +312,20 @@ def unpack_outer_core(lib_data: bytes, *, verbose: bool = False) -> bytes:
     The returned bytes are the inner core mapped at offset 0 (base-relative),
     before RELR/RELA relocations are applied.
     """
+    if len(lib_data) < 0x14 or lib_data[:4] != b"\x7fELF":
+        raise ValueError("libdexprotector.so is not an ELF image")
+    elf_class = lib_data[4]
+    machine = struct.unpack_from("<H", lib_data, 18)[0]
+    if elf_class != 2 or machine != 183:
+        abi = {
+            (1, 40): "ELF32 ARM (armeabi-v7a)",
+            (1, 3): "ELF32 x86",
+            (2, 62): "ELF64 x86-64",
+        }.get((elf_class, machine), f"ELF class {elf_class}, machine {machine}")
+        raise ValueError(
+            f"unsupported libdexprotector.so ABI ({abi}); "
+            "only ELF64 AArch64 (arm64-v8a) is supported"
+        )
     image, loads = build_vaddr_image(lib_data)
     relocs = relative_relocations(lib_data, image)
     # Apply RELATIVE relocations for a base-0 image to read init_array.

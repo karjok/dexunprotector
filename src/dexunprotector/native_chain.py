@@ -1348,30 +1348,73 @@ class C1StringDecryptor:
         if globals_off is None:
             raise ValueError("C1 string global block not found")
         self.globals_off = globals_off
-        # Handler base (A/B/keyblock) is the ADR target used with str/strh at
-        # offsets 0/4/8 in the handler.
+        # Handler base (A/B/key-block) is discovered from the handler's
+        # address computations and stores: A at +0, B at +4, and a 64-bit
+        # key-block pointer at a build-specific positive displacement (+8 or
+        # +0xc in observed builds).
         ab_base = None
+        keyblock_disp = 8
+        reg_addrs: dict[str, int] = {}
+        candidate_stores: dict[int, list[tuple[int, str]]] = {}
         for insn in analyzer.window(handler_off, 0x500):
-            if insn.mnemonic == "adr" and len(insn.ops) == 2 \
-                    and insn.ops[0].type == ARM64_OP_REG \
-                    and insn.ops[1].type == ARM64_OP_IMM:
-                target = insn.ops[1].imm
-                if 0x1000 <= target < len(analyzer.raw):
-                    # Check nearby writes with displacement 8 (keyblock ptr).
-                    idx = analyzer.insns.index(insn)
-                    for sub in analyzer.insns[idx:idx + 0x80]:
-                        if sub.mnemonic in ("str", "strh") and len(sub.ops) >= 2 \
-                                and sub.ops[1].type == ARM64_OP_MEM \
-                                and sub.insn.reg_name(sub.ops[1].mem.base) == \
-                                insn.insn.reg_name(insn.ops[0].reg) \
-                                and sub.ops[1].mem.disp == 8:
-                            ab_base = target
-                            break
-                    if ab_base is not None:
-                        break
+            ops = insn.ops
+            if insn.mnemonic in ("adr", "adrp") and len(ops) == 2 \
+                    and ops[0].type == ARM64_OP_REG \
+                    and ops[1].type == ARM64_OP_IMM:
+                reg = insn.insn.reg_name(ops[0].reg)
+                canon, _ = _normalize_reg(reg)
+                if canon:
+                    reg_addrs[canon] = ops[1].imm
+            elif insn.mnemonic == "add" and len(ops) == 3 \
+                    and ops[0].type == ARM64_OP_REG \
+                    and ops[1].type == ARM64_OP_REG \
+                    and ops[2].type == ARM64_OP_IMM:
+                dst = _normalize_reg(insn.insn.reg_name(ops[0].reg))[0]
+                src = _normalize_reg(insn.insn.reg_name(ops[1].reg))[0]
+                if dst and src in reg_addrs:
+                    reg_addrs[dst] = reg_addrs[src] + ops[2].imm
+            elif insn.mnemonic == "mov" and len(ops) == 2 \
+                    and ops[0].type == ARM64_OP_REG \
+                    and ops[1].type == ARM64_OP_REG:
+                dst = _normalize_reg(insn.insn.reg_name(ops[0].reg))[0]
+                src = _normalize_reg(insn.insn.reg_name(ops[1].reg))[0]
+                if dst and src in reg_addrs:
+                    reg_addrs[dst] = reg_addrs[src]
+            elif insn.mnemonic in ("str", "strh", "strb", "stur", "sturb",
+                                   "sturh", "stp"):
+                mem = next((op for op in ops if op.type == ARM64_OP_MEM), None)
+                if mem is None or not mem.mem.base:
+                    continue
+                base = _normalize_reg(insn.insn.reg_name(mem.mem.base))[0]
+                if base not in reg_addrs:
+                    continue
+                addr = reg_addrs[base]
+                candidate_stores.setdefault(addr, []).append(
+                    (mem.mem.disp, insn.op_str)
+                )
+        for addr, stores in candidate_stores.items():
+            disps = {disp for disp, _op in stores}
+            if not ({0, 4} <= disps):
+                continue
+            qword_disps = [
+                disp for disp, op in stores
+                if disp >= 8 and any(
+                    token.startswith("x")
+                    and not token.startswith("xzr")
+                    and not token.startswith("x29")
+                    and not token.startswith("x30")
+                    for token in op.replace("[", " ").replace("]", " ")
+                    .replace(",", " ").split()
+                )
+            ]
+            if qword_disps:
+                ab_base = addr
+                keyblock_disp = min(qword_disps)
+                break
         if ab_base is None:
             ab_base = globals_off
         self.ab_base = ab_base
+        self.keyblock_disp = keyblock_disp
 
         # Build the runtime key block exactly like the handler.
         keyblock = core.alloc(0x120, zero=True)
@@ -1397,7 +1440,7 @@ class C1StringDecryptor:
         G = core.base + ab_base
         core.write(G + 0x00, struct.pack("<I", A))
         core.write(G + 0x04, struct.pack("<H", B))
-        core.write(G + 0x08, struct.pack("<Q", keyblock))
+        core.write(G + self.keyblock_disp, struct.pack("<Q", keyblock))
         G2 = core.base + globals_off
         core.write(G2 + 0x00, struct.pack("<Q", table_addr + 0x84))
         core.write(G2 + 0x08, struct.pack("<Q", self.count))
@@ -2147,6 +2190,29 @@ def _function_bounds(analyzer: _Analyzer, start: int) -> tuple[int, int]:
     return start, end
 
 
+def _message_toggle_sites(analyzer: _Analyzer, message_off: int,
+                          disp: int) -> list[int]:
+    """Return ``strb`` sites that write ``disp`` relative to the message."""
+    sites: list[int] = []
+    for idx, insn in enumerate(analyzer.insns):
+        if insn.mnemonic != "strb" or len(insn.ops) < 2 \
+                or insn.ops[1].type != ARM64_OP_MEM \
+                or insn.ops[1].mem.disp != disp:
+            continue
+        base_name = insn.insn.reg_name(insn.ops[1].mem.base) \
+            if insn.ops[1].mem.base else ""
+        for back in range(idx - 1, max(-1, idx - 0x400), -1):
+            prev = analyzer.insns[back]
+            if prev.mnemonic == "adr" and len(prev.ops) == 2 \
+                    and prev.ops[0].type == ARM64_OP_REG \
+                    and prev.ops[1].type == ARM64_OP_IMM \
+                    and prev.insn.reg_name(prev.ops[0].reg) == base_name \
+                    and prev.ops[1].imm == message_off:
+                sites.append(insn.address)
+                break
+    return sites
+
+
 def _active_pre_top_toggles(analyzer: _Analyzer, core: native.InnerCore,
                             info: _CoreInfo) -> list[tuple[int, int]]:
     if not info.message_toggles:
@@ -2199,22 +2265,12 @@ def _active_pre_top_toggles(analyzer: _Analyzer, core: native.InnerCore,
         spans.append((lo, hi))
     active = []
     for disp, value in info.message_toggles:
-        for insn in analyzer.insns:
-            if insn.mnemonic == "strb" and len(insn.ops) >= 2 \
-                    and insn.ops[1].type == ARM64_OP_MEM \
-                    and insn.ops[1].mem.disp == disp:
-                if any(lo <= insn.address < hi for lo, hi in spans):
-                    active.append((disp, value))
-                    break
-        else:
-            for insn in analyzer.window(
-                    core.entry_offset,
-                    max(0x40, top_call.address - core.entry_offset)):
-                if insn.mnemonic == "strb" and len(insn.ops) >= 2 \
-                        and insn.ops[1].type == ARM64_OP_MEM \
-                        and insn.ops[1].mem.disp == disp:
-                    active.append((disp, value))
-                    break
+        sites = _message_toggle_sites(analyzer, info.message_off, disp)
+        if any(lo <= site < hi for site in sites for lo, hi in spans):
+            active.append((disp, value))
+            continue
+        if any(core.entry_offset <= site < top_call.address for site in sites):
+            active.append((disp, value))
     return active
 
 
