@@ -133,9 +133,35 @@ def _collect_plain_strings(context_apk: str, blobs: dict[str, bytes],
 
     plaintext: dict[tuple[int, str], str] = {}
 
+    if profile.get("kind") == "native":
+        decryptor = profile["decryptor"]
+        for filename, data in written:
+            try:
+                sites = strings_mod.call_sites(data, patterns, filename)
+            except (struct.error, ValueError, IndexError):
+                continue
+            for index, descriptor, _label in sites:
+                if (index, descriptor) in plaintext:
+                    continue
+                dotted = descriptor[1:-1].replace("/", ".") \
+                    if descriptor.startswith("L") else descriptor
+                try:
+                    value = decryptor.decrypt(index, dotted)
+                except Exception:
+                    value = None
+                if value is not None:
+                    plaintext[(index, descriptor)] = value
+        return plaintext
+
     if profile.get("kind") == "classic":
         entries = None
-        for blob in blobs.values():
+        wanted = profile.get("asset_sha256")
+        ordered_blobs = list(blobs.values())
+        if wanted:
+            ordered_blobs.sort(
+                key=lambda blob: hashlib.sha256(blob).hexdigest() != wanted
+            )
+        for blob in ordered_blobs:
             try:
                 entries = strings_mod.classic_entries(blob)
             except (struct.error, ValueError):
@@ -390,7 +416,8 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
             say("deriving container header")
             try:
                 derived = derive_mod.derive_header(
-                    apk_path, blobs, base_apk=context_apk
+                    apk_path, blobs, base_apk=context_apk,
+                    paths=pattern_paths,
                 )
             except ValueError as exc:
                 if derive is True:
@@ -565,7 +592,8 @@ def unprotect(apk_path: str, out_dir: str | None = None, *,
     elif written and derive is not False:
         try:
             string_profile = derive_mod.derive_string_profile(
-                apk_path, blobs, base_apk=context_apk
+                apk_path, blobs, base_apk=context_apk,
+                paths=pattern_paths,
             )
         except ValueError as exc:
             string_profile = None

@@ -52,7 +52,7 @@ def test_classic_decrypt_entry_roundtrip():
     a = 0x10D82D27
     b = 0x6BAD
     index = 0xDC0
-    caller = "com.dexprotector.detector.envchecks.MainActivity"
+    caller = "com.example.SampleActivity"
     plaintext = "manualInstall"
     ciphertext = _encrypt_bytes(plaintext.encode("utf-8"), index, caller,
                                 key, a, b)

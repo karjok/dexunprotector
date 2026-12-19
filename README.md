@@ -4,11 +4,11 @@
 
 <p align="center">
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-1.9.0-1f6feb?style=flat-square" alt="Version 1.9.0"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-1.10.0-1f6feb?style=flat-square" alt="Version 1.10.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-2ea44f?style=flat-square" alt="GPL-3.0-or-later"></a>
 </p>
 
-`dex(un)protector` is a static-first command-line tool and Python library for Android packages protected by DexProtector. It resolves the 44-byte container header, scans shipped assets for encrypted DEX frames, repairs DEX metadata, and writes both the APK's public `classes*.dex` and the recovered private payload. For supported builds it also decrypts the per-build string table and substitutes the literals into jadx output, with the original index kept as a comment. The command and Python package are both named `dexunprotector`.
+`dex(un)protector` is a static-first command-line tool and Python library for Android packages protected by DexProtector. It resolves the 44-byte container header, scans shipped assets for encrypted DEX frames, repairs DEX metadata, and writes both the APK's public `classes*.dex` and the recovered private payload. For native-core builds it also decrypts the string table and substitutes the literals into jadx output, with the original index kept as a comment. The command and Python package are both named `dexunprotector`.
 
 > Use this project only on applications you own or are authorized to analyze. Extracting protected code may be restricted by law, contracts, or terms of service.
 
@@ -32,7 +32,7 @@
 
 DexProtector moves application bytecode out of plaintext `classes*.dex` files and into protected container assets, leaving small native-backed stubs behind. Recovering the original code requires locating the container, obtaining or deriving its key material, decrypting the frame, and repairing the DEX header that the packer altered.
 
-`dex(un)protector` automates that workflow. A normal run does not launch the target app and does not require a device. For supported build profiles, the header is derived from a profile-specific mix of the APK's signing certificate, plaintext stub DEX, and build-specific constants compiled into the tool. If derivation is not available, the tool can fall back to a fingerprint-keyed database, an explicitly supplied header, or an opt-in runtime capture from a rooted arm64 device.
+`dex(un)protector` automates that workflow. A normal run does not launch the target app and does not require a device. For builds carrying the DexProtector native core, the header and string profile are derived offline from the APK bytes by emulating the core's shipped ARM64 stages and its build-local registry/key-9/bootstrap conversions. No per-build key profile is compiled into the generic path. When native derivation is unavailable, the tool falls back to a fingerprint-keyed database, an explicitly supplied header, or an opt-in runtime capture from a rooted arm64 device.
 
 The same pipeline handles split APK sets and `.apks`, `.xapk`, and `.apkm` bundles. Assets are collected across the whole set, while the signing certificate and plaintext stub context are taken from the base APK. Extracted DEX files are deduplicated, structurally validated, and checksum-repaired before being written.
 
@@ -42,7 +42,7 @@ It is intended for security researchers, reverse engineers, and application team
 
 ### Key acquisition
 
-- **Offline profile derivation.** Two observed DexProtector container-header profiles can be replayed using shipped APK data plus profile constants compiled into the tool. Derivation requires no device and no captured key. The default mode is automatic, with strict and disabled modes available.
+- **Offline native-core derivation.** The generic chain unpacks `libdexprotector.so`'s inner core with Unicorn, discovers the PRK/signature/resource/self-hash stages and dispatcher features from the shipped ARM64 code, executes key-9/bootstrap Dalvik mixers statically, and derives the container header and string decryptor from APK bytes alone. It covers the observed native-core families (C1, C2, S, and classic S) without per-build asset hashes, certificates, class names, or fixed addresses. Legacy profile helpers remain only for compatibility and self-tests. The default mode is automatic, with strict and disabled modes available.
 - **Fingerprint key database.** Entries can be matched by asset SHA-256, signer certificate SHA-256, or APK SHA-256. The bundled database and the per-user database are merged for normal runs.
 - **Explicit header input.** A known 44-byte key/nonce header can be supplied as 88 hex characters, bypassing derivation and database lookup.
 - **Opt-in runtime capture.** On a rooted arm64 device, a small native helper locates the live ChaCha8 decryptor, captures the key and nonce with a hardware breakpoint, and validates the result against the pulled APK before saving it.
@@ -64,8 +64,8 @@ It is intended for security researchers, reverse engineers, and application team
 ### Analysis hand-off
 
 - **Consolidated maps at the app root.** `strings.tsv` and `access.tsv` are written in the app output folder. `strings.tsv` has `index`, `placeholder`, `plaintext`, `original`, `dex`, `caller`, `file`, and `line`; `access.tsv` has `index`, `dex`, `caller`, `file`, and `line`. The `file` and `line` columns are filled when jadx sources exist.
-- **Static string decryption for supported builds.** The profiled 17.x resource-table build and the classic `se.dat` build are decrypted statically. The 17.x table uses AES-128-CTR keyed by the Java hash of the calling class, followed by a byte shuffle. The classic table uses an L3-derived AES-128 key, the same caller-class hash, and a different byte transform. No device is involved.
-- **Explicit string headers for compatible 17.x builds.** `--table-header` (44 bytes) and `--string-header` (66 bytes) run the same 17.x-format string pipeline on any build whose two PRF headers are known. A build that changed the table layout or cipher needs a new profile; the header override alone is not enough.
+- **Static string decryption.** Native-core builds use an emulated `s()` decoder for the caller-bound string table; current resource-table payloads are authenticated with ChaCha20-Poly1305 before any zero-padding structural check. Classic `se.dat` builds use an L3-derived AES-128 key, the caller-class Java hash, and the classic byte transform. No device is involved.
+- **Explicit string headers for compatible 17.x builds.** `--table-header` (44 bytes) and `--string-header` (66 bytes) run the 17.x-format string pipeline on any build whose two PRF headers are known. A build that changed the table layout or cipher needs native-handler support or an explicit compatible profile; the header override alone is not enough.
 - **Automatic jadx annotation.** `--jadx` decompiles every extracted DEX (public and decrypted) and rewrites the sources so resolved literals appear as real Java strings, with the original encrypted literal and string ID kept in a trailing comment (for example `"text" /* original: "\u0001"; id: <STR:0001> */`). Unresolved literals keep their original code and an ID comment; no separate pass or manual mapping is needed.
 - **jadx-gui project.** With `--jadx`, the tool also writes `<app>.jadx`, a jadx-gui project that opens both the public and decrypted DEX in one window and expands the `Inputs → Files` tree so each DEX is visible as its own entry.
 - **Progress feedback.** Long steps print status lines (asset scan, DEX writes, string table, each jadx input, annotation, maps); `-q` suppresses them.
@@ -81,13 +81,13 @@ It is intended for security researchers, reverse engineers, and application team
 
 ## Scope and limitations
 
-- **Two static container-header profiles.** Automatic offline derivation works only for the exact build profiles compiled into this release. The static string layer is still profile-driven: the 17.x resource-table build and the classic `se.dat` build are supported, and other builds keep encoded indices unless their table format and headers are analyzed. A new protection build typically requires a new profile, a database entry, a known header, or runtime capture.
-- **Code extraction, not full unpacking.** The tool recovers DEX and, for supported builds, the string table. It does not decrypt APK resources, arbitrary protected assets, or native code. It does not remove RASP, anti-debug, anti-tamper, or integrity checks.
-- **String and Hide-Access layers are only partly resolved.** For the supported 17.x and classic builds the string tables are decrypted and substituted into jadx sources. Other builds still carry encoded string indices, and Hide-Access calls remain indices everywhere. The maps make those calls traceable; they do not resolve Hide-Access targets.
+- **Native-core family coverage.** Generic offline derivation covers the observed C1, C2, S, and classic S families (neutral labels A, B, C, E, F, G, H) using APK bytes only. A new native-core family with changed stage patterns needs generic discovery extensions in `native_chain.py`, a database entry, a known header, or runtime capture.
+- **Code extraction, not full unpacking.** The tool recovers DEX and, for the observed families, the string table. It does not decrypt APK resources, arbitrary protected assets, or native code. It does not remove RASP, anti-debug, anti-tamper, or integrity checks.
+- **String and Hide-Access layers.** For the observed families the string tables are decrypted and substituted into jadx sources. Hide-Access calls remain indices everywhere. The maps make those calls traceable; they do not resolve Hide-Access targets.
 - **Runtime capture is arm64-only.** It requires a rooted device, a compatible protector core, and `perf_event_paranoid` set to `1` or lower.
 - **AAB is not handled directly.** Convert an Android App Bundle to an `.apks` set with bundletool before extraction.
 - **Heuristic asset discovery.** Only files under `assets/` of at least 1 MiB and files with `.dat`, `.bin`, or `.mp3` extensions are considered. Containers stored under other names or below the asset threshold are not scanned.
-- **Build-specific class names.** The native string decryptor and Hide-Access class are discovered from the plaintext stub by signature, not by name. Known builds have used `ProtectedApp.s`/`LibApp.a`, `ProtectedApplication.s`/`LibApplication.i`, and `ProtectedStarkVPN.s`/`LibStarkVPN.i`; other renamed stubs are handled the same way. When discovery returns nothing, annotation falls back to generic `Protected*.s` and `Lib*.a`/`Lib*.i` patterns.
+- **Build-specific class names.** The native string decryptor and Hide-Access class are discovered from the plaintext stub by signature, not by name. Renamed stub classes are handled by discovery, and annotation falls back to generic `Protected*.s` and `Lib*.a`/`Lib*.i` patterns when discovery returns nothing.
 
 ## Architecture and workflow
 
@@ -97,8 +97,8 @@ The extractor is deliberately artifact-driven. A normal run reads the APK ZIP en
 
 1. **Resolve targets.** A target can be an APK, a split directory, an `.apks`/`.xapk`/`.apkm` bundle, or an installed package name. Package names are pulled with `adb`.
 2. **Collect artifacts.** The tool reads all selected assets from every APK in the set and computes fingerprints used for derivation and key-database matching.
-3. **Resolve a header.** An explicit header wins. Otherwise automatic or strict derivation is attempted, followed by the key database. On a key miss, runtime capture is attempted only when explicitly allowed and the package contains `libdexprotector.so`.
-4. **Locate and decrypt frames.** With a header, assets are scanned for encrypted or plaintext zstd/DEX magic. Matching frames are decrypted with ChaCha8 and decompressed, or accepted as raw/plaintext DEX.
+3. **Resolve a header.** An explicit header wins. Otherwise automatic or strict native-core derivation is attempted, followed by the key database. On a key miss, runtime capture is attempted only when explicitly allowed and the package contains `libdexprotector.so`.
+4. **Locate and decrypt frames.** With a header, assets are scanned for encrypted or plaintext zstd/DEX magic. Matching frames are decrypted with ChaCha8 and decompressed, decrypted as ChaCha20-Poly1305 sealed frames, or accepted as raw/plaintext DEX.
 5. **Validate and repair.** Each candidate is checked for DEX structure and `map_list` consistency. The checksum and signature are recomputed and duplicate DEX files are discarded.
 6. **Write and analyze.** DEX files are classified and written with `public_`/`decrypted_` prefixes. `strings.tsv` and `access.tsv` are generated when the stub patterns can be discovered. With `--jadx`, all emitted DEX are decompiled, resolved literals are substituted into the sources, and a jadx-gui project is written.
 7. **Report.** The CLI prints per-target details and a summary. For a normal extraction run, the exit status reflects whether at least one DEX was extracted.
@@ -118,10 +118,10 @@ flowchart TD
 
     HEADERMODE -->|"Yes"| HEADER["Use 44-byte header"]
     HEADERMODE -->|"No"| DERIVE{"Derivation mode"}
-    DERIVE -->|"--derive or auto"| PROFILE["Match container profile by asset SHA-256<br/>and verify signer certificate"]
-    PROFILE --> PROFILEOK{"Profile matched and verified?"}
-    PROFILEOK -->|"Yes"| HEADER
-    PROFILEOK -->|"No"| STRICT{"Strict --derive?"}
+    DERIVE -->|"--derive or auto"| NATIVE["Unpack native core and discover<br/>PRK/signature/resource/self-hash stages"]
+    NATIVE --> NATIVEOK{"Native header derived?"}
+    NATIVEOK -->|"Yes"| HEADER
+    NATIVEOK -->|"No"| STRICT{"Strict --derive?"}
     STRICT -->|"Yes"| ERRKEY["Report 'no key'"]
     STRICT -->|"No"| DB["Look up key database<br/>asset, then certificate, then APK SHA-256"]
     DERIVE -->|"--no-derive"| DB
@@ -134,8 +134,8 @@ flowchart TD
     CAPOK -->|"No"| NOHEADER
     RUNTIME -->|"No"| NOHEADER
 
-    HEADER --> SCAN["Scan assets for encrypted or plaintext<br/>zstd and DEX frame magic"]
-    SCAN --> DECRYPT["ChaCha8 decrypt<br/>zstd decompress or raw DEX"]
+    HEADER --> SCAN["Scan assets for encrypted or plaintext<br/>zstd, DEX, and Poly1305 frame magic"]
+    SCAN --> DECRYPT["ChaCha8 decrypt + zstd decompress,<br/>Poly1305 open, or raw/plaintext DEX"]
     DECRYPT --> VALIDATE["Validate DEX and map_list<br/>repair Adler-32 and SHA-1"]
     VALIDATE --> CANDIDATES["Decrypted DEX candidates"]
     HEADER --> PUBLIC["Collect public classes*.dex<br/>from the base APK"]
@@ -144,7 +144,7 @@ flowchart TD
     CANDIDATES --> DEDUPE["Deduplicate by SHA-256<br/>label public / decrypted"]
     PUBLIC --> DEDUPE
     DEDUPE --> WRITE["Write DEX files"]
-    WRITE --> STRINGS["Decrypt string table<br/>when a profile matches"]
+    WRITE --> STRINGS["Derive and decrypt string table<br/>native, AEAD, or classic layout"]
     STRINGS --> MAPS["Write strings.tsv / access.tsv"]
     MAPS --> ANALYSIS{"--jadx?"}
     ANALYSIS -->|"No"| REPORT["Build report"]
@@ -167,11 +167,12 @@ flowchart TD
 | `cli.py` | Argument parsing, target dispatch, key-miss runtime capture, and presentation. |
 | `core.py` | `unprotect()` / `unprotect_all()` orchestration, header resolution, frame extraction, deduplication, classification, map/project output, and `Report` construction. |
 | `apk.py` | APK/ZIP inspection, split and bundle expansion, asset selection, signer certificate extraction, manifest package parsing, and `adb` pulls. |
-| `derive.py`, `derive_profile.py` | Build-profile detection and the offline key ladder, including the static constants and string-profile table for supported builds. |
+| `derive.py`, `derive_profile.py` | Public derivation API: generic native-core derivation is authoritative; legacy profile vectors remain for compatibility and self-tests. |
+| `native.py`, `native_chain.py`, `dalvik.py` | Outer/inner ARM64 emulation with Unicorn, generic core-stage and dispatcher discovery, resource/key-9/classic conversion, and static Dalvik execution for build-local mixers. |
 | `keys.py` | Bundled and per-user key database loading, merging, fingerprint lookup, and user database path selection. |
 | `container.py`, `chacha.py` | Frame scanning, ChaCha8 keystream generation, zstd decompression, raw DEX framing, and ChaCha20-Poly1305 frame decryption. |
 | `dex.py` | DEX header validation, `map_list` checks, checksum/signature repair, and class/package helpers. |
-| `strings.py` | Static string-table location, per-call AES-128-CTR entry decryption, and call-site matching. |
+| `strings.py` | Static string-table location, AEAD/legacy table parsing, classic AES-128-CTR entry decryption, and call-site matching; native handlers are emulated through `native_chain.py`. |
 | `stub.py`, `dexmap.py`, `reconstruct.py` | Discovery of native string/Hide-Access methods, DEX call-site scanning, jadx source annotation, and source-position collection. |
 | `runtime.py`, `runtime/capture.c` | Optional device capture orchestration and the arm64 helper that reads the live key material. |
 | `ui.py` | Banner, status lines, tables, warnings, and summary formatting. |
@@ -183,7 +184,7 @@ flowchart LR
     CLI --> RUNTIME["runtime.py<br/>optional device capture"]
 
     CORE --> APK["apk.py<br/>APK, splits, bundles, adb, cert"]
-    CORE --> DERIVE["derive.py + derive_profile.py<br/>offline header derivation"]
+    CORE --> DERIVE["derive.py + native_chain.py<br/>generic native-core derivation"]
     CORE --> KEYS["keys.py<br/>fingerprint key database"]
     CORE --> CONTAINER["container.py<br/>frame scan and decrypt"]
     CORE --> DEX["dex.py<br/>validate and repair"]
@@ -207,16 +208,22 @@ flowchart LR
     RUNTIME -.-> ADB["adb + capture helper<br/>external device"]
 ```
 
-### Static derivation profiles
+### Generic native-core derivation
 
-Two container-header build profiles are compiled into this release. Both are selected by the SHA-256 of a container asset and verified against the APK signing certificate. The static string layer has a separate profile table and recognizes the 17.x resource-table build and the classic `se.dat` build.
+The extractor resolves the protected header and string profile from the APK
+bytes without per-build key constants:
 
-| Profile | Replayed chain |
+| Stage | Generic implementation |
 | --- | --- |
-| Profile 1 — full chain | Builds the pre-L1 seed from the core constants, pin record, signing certificate, base `classes.dex` prefix, core self-hash, and Java key. The L1 vectors are verified before the header is returned. |
-| Profile 2 — sealed seed | Starts from a fixed pre-L1 seed, mixes in the loader key, runs the L1 PRF, and derives the 44-byte header stream. It requires an exact asset and certificate match. |
+| Outer loader | Emulates the ARM64 loader in `libdexprotector.so` to unpack, relocate, and wipe the inner core. |
+| PRK stages | Discovers and calls the shipped top-HMAC, APK signing-scheme mix, public `classes*.dex` resource mix, and core self-hash stage. |
+| C1/C2 families | Decrypts registry entry 9 with the discovered resource-9 label, executes the bootstrap DEX mixer statically, runs the L1/L2/L3 ladder, validates the container header, and emulates the native `s()` string decoder. |
+| S family | Decrypts the key-9 helper DEX with the discovered keyed hash and bundle decryptor, resolves the native `wt` constant, executes the Dalvik mixer, walks dispatcher features, and emulates the native `s()` decoder. |
+| Classic S family | Extracts public DEX static byte arrays via Dalvik `<clinit>`, derives the helper-bundle key, decrypts the helper DEX, executes its mixer with the fake-JNI native constant and public helper methods, validates the classic header, and decrypts `se.dat`. |
 
-The constants in `derive_profile.py` and the string-profile entry in `derive.py` are build-specific. Profiles are selected by artifact fingerprints, not package name; different builds of the same app can use different keys. If the asset is not recognized, `derive_header()` returns `None`. If Profile 1 matches the asset but its certificate, base `classes.dex`, or L1 verification does not, it raises an error instead of returning a wrong key. Profile 2 raises on a certificate mismatch.
+The legacy profile helpers in `derive_profile.py`/`derive.py` remain only for
+compatibility and `--selftest` vectors; successful derivation for the observed
+families A, B, C, E, F, G, and H uses the generic native path.
 
 ### Runtime capture path
 
@@ -259,7 +266,7 @@ Capture is never attempted by a normal static run. Use `--runtime` to allow it o
 | --- | --- |
 | Python | 3.10 or newer. The code uses modern type annotations and `importlib.resources`. |
 | Host operating system | Linux, macOS, or Windows for the Python CLI and library. Device workflows additionally require `adb`; the helper build script is POSIX shell. |
-| Python packages | `pycryptodome>=3.20` and `zstandard>=0.22`, installed automatically with the package. |
+| Python packages | `capstone>=5.0`, `pycryptodome>=3.20`, `unicorn>=2.1`, and `zstandard>=0.22`, installed automatically with the package. |
 | Memory | All selected assets are read fully into memory. Peak usage scales with the total size of selected assets and decrypted output. |
 | Disk | Space for extracted DEX files and, when requested, jadx sources, maps, and the `.jadx` project. |
 | Network | None for static extraction. Device workflows use `adb`; the package contains no network client. |
@@ -392,7 +399,7 @@ Normal extraction resolves a header in this order:
 4. **Runtime capture** — only if `--runtime` is set, no key was found, and the target contains `libdexprotector.so`.
 5. **Public DEX collection** — the plaintext `classes*.dex` shipped in the APK are always emitted as `public_*.dex`. If no header was found, this is the only code available and a warning is recorded.
 
-Strict derivation is useful when verifying that a build is one of the supported profiles:
+Strict derivation is useful when verifying that a build can be handled by the generic native-core chain offline:
 
 ```bash
 dexunprotector app.apk --derive -o out
@@ -494,7 +501,7 @@ The DEX-level call-site scan runs on every extraction when the stub patterns are
 | `strings.tsv` | `index`, `placeholder`, `plaintext`, `original`, `dex`, `caller`, `file`, `line` | DEX instruction scan, plus jadx source positions |
 | `access.tsv` | `index`, `dex`, `caller`, `file`, `line` | DEX instruction scan, plus jadx source positions |
 
-`plaintext` is filled for entries resolved by a supported string profile (17.x resource table or classic `se.dat`) and empty otherwise. `file` and `line` are filled when jadx sources exist. The DEX files themselves are not modified by this stage. Hide-Access targets remain unresolved.
+`plaintext` is filled for entries resolved by a static string profile (native string decoder, 17.x resource table, or classic `se.dat`) and empty otherwise. `file` and `line` are filled when jadx sources exist. The DEX files themselves are not modified by this stage. Hide-Access targets remain unresolved.
 
 ### Python API
 
@@ -642,7 +649,7 @@ Capture persists entries to the selected database and skips an entry with the sa
 
 ### Recover string literals
 
-For a recognised profile, static extraction decrypts the string table automatically and fills the `plaintext` column of `strings.tsv`; `--jadx` also substitutes the literals into the Java sources. This covers both supported layouts: the 17.x resource table and the classic `se.dat` table. For another compatible 17.x build whose two PRF headers are known, supply them explicitly. The container header still comes from `--derive`, `--header`, or the key database:
+For builds carrying a recognized native core, static extraction decrypts the string table automatically and fills the `plaintext` column of `strings.tsv`; `--jadx` also substitutes the literals into the Java sources. This covers the native string decoder, the 17.x resource-table layout, and the classic `se.dat` table. For another compatible 17.x build whose two PRF headers are known, supply them explicitly. The container header still comes from `--derive`, `--header`, or the key database:
 
 ```bash
 dexunprotector app.apk -o out \
@@ -670,7 +677,7 @@ Strict derivation is a useful compatibility check:
 dexunprotector sample.apk --derive -v -o verified
 ```
 
-Success means the asset and certificate matched one of the compiled profiles and derivation completed without a verification error. A failure reports `no key: ...`; it does not silently fall back to other sources. The extracted DEX and `strings.tsv`/`access.tsv` maps, when present, land under `verified/<base-stem>/`.
+Success means the native chain derived and validated the container header and string profile using only the APK bytes. A failure reports `no key: ...`; it does not silently fall back to other sources. The extracted DEX and `strings.tsv`/`access.tsv` maps, when present, land under `verified/<base-stem>/`.
 
 ### Analyze a split bundle with jadx
 
@@ -680,7 +687,7 @@ For an XAPK or APKS set where protected assets live in a split and the certifica
 dexunprotector app.xapk --jadx -o analysis
 ```
 
-Assets from all APKs are merged for key lookup and extraction. The command produces public and decrypted DEX, jadx sources with resolved literals where available, and `analysis/<base-stem>/strings.tsv`, `access.tsv`, and `<base-stem>.jadx`. The maps can then be correlated with the call sites; Hide-Access calls remain indices, and string literals stay encoded outside supported profiles.
+Assets from all APKs are merged for key lookup and extraction. The command produces public and decrypted DEX, jadx sources with resolved literals where available, and `analysis/<base-stem>/strings.tsv`, `access.tsv`, and `<base-stem>.jadx`. The maps can then be correlated with the call sites; Hide-Access calls remain indices, and string literals remain indexed when string derivation fails for an unhandled layout.
 
 ### Capture from a rooted test device
 
@@ -702,8 +709,8 @@ dexunprotector --capture com.example.app --serial "$SERIAL"
 
 | Symptom | Cause | Solution |
 | --- | --- | --- |
-| `no key for this APK; protected container not decrypted` | No explicit header, no matching derivation profile, and no key database entry. | Run with `-v` to confirm, then provide `--header`, add a key database entry, or use `--runtime` on an authorized rooted device. |
-| `no key: no derivation profile for this APK` | `--derive` was requested but the build's asset/certificate does not match a compiled profile. | Remove `--derive` to allow the key database and public DEX output, or supply a header/database entry. |
+| `no key for this APK; protected container not decrypted` | No explicit header, native derivation failed, and no key database entry matched. | Run with `-v` to confirm, then provide `--header`, add a key database entry, or use `--runtime` on an authorized rooted device. |
+| `no key: no derivation profile for this APK` | `--derive` was requested but the generic native derivation failed for this APK. | Remove `--derive` to allow the key database and public DEX output, supply a header/database entry, or inspect `-v` for the native discovery failure. |
 | `no large assets found` | No `assets/` entry is at least 1 MiB and no `.dat`, `.bin`, or `.mp3` entry exists. | Verify the target is an APK and inspect its ZIP entries. Files stored under other names are outside the scan rules. |
 | `no DEX found in the container` | The header does not belong to this build, the frame encoding is unsupported, or the asset is damaged. | Verify the header, try another key database entry, and run with `-v` to inspect per-frame warnings. |
 | `no protected container DEX found; extracted public classes*.dex` | The app has no decryptable protected container or no key was available, but plaintext DEX entries exist. | If the app is expected to be protected, acquire a key. Otherwise this is the expected output. |
@@ -728,10 +735,10 @@ dexunprotector --capture com.example.app --serial "$SERIAL"
 
 | Symptom | Cause | Solution |
 | --- | --- | --- |
-| A new DexProtector build produces no key | The static profile and capture pattern are build-specific. | Add a profile, use a known header/key database entry, or update the capture pattern after analyzing the new core. |
+| A new DexProtector build produces no key | The native stage patterns changed or the build uses a new core family, and the capture pattern is build-specific. | Extend generic discovery in `native_chain.py`, use a known header/key database entry, or update the capture pattern after analyzing the new core. |
 | `aarch64 clang not found in Android NDK` | The NDK installation is incomplete or the host toolchain directory is missing. | Install a complete NDK that includes `toolchains/llvm/prebuilt`. |
-| Java sources contain only placeholders | The jadx sources were not generated, the build's string profile did not match, or the discovered class/method names do not match the call sites. | Confirm jadx is on `PATH`; rerun with `--jadx`; check the `plaintext` column in `strings.tsv` and the descriptors returned by `dexunprotector.stub.find_descriptors()`. |
-| `plaintext` column is empty and Java strings keep their IDs | The container header was recovered, but the build's **string-table profile** is not compiled in. A runtime/header capture only unlocks the DEX container; it does not derive the string table key. | Add a string profile for the build, supply `--table-header`/`--string-header` for a compatible 17.x table, or capture the string decryptor separately. Run with `-v` to confirm the `no static string profile` warning. |
+| Java sources contain only placeholders | The jadx sources were not generated, the native string profile was not derived, or the discovered class/method names do not match the call sites. | Confirm jadx is on `PATH`; rerun with `--jadx`; check the `plaintext` column in `strings.tsv` and the descriptors returned by `dexunprotector.stub.find_descriptors()`. |
+| `plaintext` column is empty and Java strings keep their IDs | The container header was recovered, but the native string handler was not derived or the build uses an unhandled table layout. A runtime/header capture only unlocks the DEX container; it does not derive the string table key. | Inspect `-v` output and `NativeDerivation.info`; extend generic string-handler discovery, supply `--table-header`/`--string-header` for a compatible 17.x table, or capture the string decryptor separately. Run with `-v` to confirm the `no static string profile` warning. |
 
 ## Development and testing
 
@@ -754,8 +761,10 @@ The tests are offline and use synthetic APK/ZIP files, known ChaCha8 and derivat
 - Key database loading, merging, and deduplication.
 - Bundle expansion, recursive split discovery, and base APK selection.
 - Static-first behavior, strict derivation errors, and split-set merging.
-- Derivation profile vectors and Java-key reproduction.
+- Derivation vectors and Java-key reproduction.
 - Static string-table framing, per-call decryption, and byte shuffle.
+- Classic `se.dat` table parsing, AES-128-CTR decryption, and modified UTF-8 handling.
+- Synthetic native helper tests: AEAD payloads without a zero block, Dalvik static byte-array execution, and native PRF helpers.
 - jadx source annotation and generic class/method patterns.
 - CLI package detection and UI formatting.
 
@@ -796,7 +805,7 @@ Do not attach proprietary APKs, extracted DEX files, captured headers, key datab
 
 ### Proposing features
 
-Describe the build or container variant involved, the observed behavior, and the expected result. For a new derivation profile or capture pattern, include the relevant artifact hashes and a minimal test vector where it is safe to share them. Avoid feature requests that depend on running untrusted apps outside the documented, authorized workflow.
+Describe the build or container variant involved, the observed behavior, and the expected result. For a changed native stage or capture pattern, include the relevant artifact structure and a minimal test vector where it is safe to share it. Avoid feature requests that depend on running untrusted apps outside the documented, authorized workflow.
 
 ### Submitting changes
 
@@ -804,7 +813,7 @@ Describe the build or container variant involved, the observed behavior, and the
 - Keep commits focused and use an imperative subject line. Conventional Commits are acceptable but not required.
 - Add or update tests for behavior changes and update this README when a command, option, or limitation changes.
 - Keep the CLI's default behavior static-first and preserve the existing error messages when possible; scripts and troubleshooting documentation rely on them.
-- For a new container-header profile, put constants in `derive_profile.py`; for a new string-table profile, add an entry to `_STRING_PROFILES` in `derive.py`. Add known-answer tests and keep class/method discovery generic in `stub.py` rather than hardcoding names in extractors.
+- Extend generic discovery in `native_chain.py` (stage patterns, dispatcher features, native string handlers, Dalvik mixer shapes) rather than adding per-build constants; keep compatibility test vectors in `derive_profile.py` separate from the extraction path. Add synthetic neutral tests and keep class/method discovery generic in `stub.py` rather than hardcoding target names in extractors.
 - Do not commit APKs, extracted DEX, key databases, captured headers, or generated output. The repository's `.gitignore` excludes common output paths, but verify before committing.
 
 ## License
@@ -813,8 +822,10 @@ This project is licensed under the [GNU General Public License v3.0 or later](ht
 
 ## Acknowledgements
 
-- [PyCryptodome](https://www.pycryptodome.org/) provides AES and ChaCha20-Poly1305 primitives.
+- [PyCryptodome](https://www.pycryptodome.org/) provides AES, ChaCha20, and ChaCha20-Poly1305 primitives.
 - [zstandard](https://github.com/indygreg/python-zstandard) provides zstd decompression.
+- [Capstone](https://www.capstone-engine.org/) provides ARM64 disassembly for native-core discovery.
+- [Unicorn](https://www.unicorn-engine.org/) provides ARM64 emulation for the unpacked inner core.
 - [jadx](https://github.com/skylot/jadx) provides Java decompilation for the optional analysis stages.
 - Android platform-tools and the Android NDK support device pulls, runtime capture, and helper builds.
 - Romain Thomas's public write-up, [A Glimpse Into DexProtector](https://www.romainthomas.fr/post/26-01-dexprotector/), provides background on DexProtector's loader and container design.

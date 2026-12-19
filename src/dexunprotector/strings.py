@@ -1,13 +1,18 @@
 """Static recovery of DexProtector string literals.
 
-Two shipped table layouts are implemented:
+Three shipped table/decoder layouts are supported:
 
+* **Native handler.**  `native_chain.C1StringDecryptor` and
+  `NativeStringDecryptor` emulate the shipped ARM64 ``s()`` functions in
+  Unicorn for the observed C1/C2/S families.  The AEAD-sealed resource table
+  is located by `find_string_table`; the native handler performs the
+  caller-bound per-entry decryption.
 * **17.x resource table.**  Every byte comes from the protected asset
   (``assets.dat`` and friends), which ends with an encrypted resource table:
   ``[ciphertext][16-byte tag][u8 ciphertext_length]``.  One table entry is the
   encrypted string table (``u32 count`` at ``payload+0x80`` followed by
-  ULEB128 lengths and ciphertext).  Each ``s()`` call site passes a token that
-  decodes to an index; the plaintext is AES-128-CTR over the entry with a
+  ULEB128 lengths and ciphertext).  Call sites pass a token that decodes to an
+  index; the legacy plaintext path uses AES-128-CTR over the entry with a
   counter word derived from the Java hash of the calling class name, followed
   by a per-byte shuffle.
 * **Classic ``se.dat``.**  The table stores ``u32 count`` at ``0xA0`` and
@@ -16,8 +21,8 @@ Two shipped table layouts are implemented:
   followed by a different byte transform.  The text is Java modified UTF-8.
 
 The header material and key blob are build-specific and supplied by
-:mod:`dexunprotector.derive`; this module only implements the formats and the
-ciphers, so it works for any build whose derivation is known.
+:mod:`dexunprotector.derive`; this module implements the formats, ciphers, and
+table location logic for compatible builds.
 """
 
 from __future__ import annotations
@@ -196,28 +201,33 @@ def find_string_table(asset: bytes, entries: list[tuple[int, int, int]],
                       header: bytes) -> tuple[int, int, bytes, list[tuple[int, int]]] | None:
     """Return ``(offset, length, payload, payload_entries)`` for the string table.
 
-    The zero padding at ``payload+0x40`` selects the right resource, then the
-    payload is verified with ChaCha20-Poly1305 (current builds) or with the raw
-    ChaCha20 stream used by the footer-table path.
+    Current builds authenticate the payload with ChaCha20-Poly1305; older
+    builds use a raw ChaCha20 stream selected by the zero padding at
+    ``payload+0x40``.  Try the authenticated layout first (no structural
+    prefilter is required), then fall back to the legacy stream layout.
     """
     for rid, offset, length in entries:
         if length <= _TAG_LEN + 0x80:
             continue
         ciphertext = asset[offset:offset + length - _TAG_LEN]
         tag = asset[offset + length - _TAG_LEN:offset + length]
-        block = _payload_block(ciphertext, header)
-        if block is None:
-            continue
         try:
             payload = ChaCha20_Poly1305.new(
                 key=header[:32], nonce=header[32:44]
             ).decrypt_and_verify(ciphertext, tag)
+            parsed = _valid_payload(payload)
+            if parsed is not None:
+                return offset, length, payload, parsed
         except Exception:
-            stream = _stream(header[:32], header[32:44], block * 64 + len(ciphertext))
-            payload = bytes(
-                a ^ b
-                for a, b in zip(ciphertext, stream[block * 64:block * 64 + len(ciphertext)])
-            )
+            pass
+        block = _payload_block(ciphertext, header)
+        if block is None:
+            continue
+        stream = _stream(header[:32], header[32:44], block * 64 + len(ciphertext))
+        payload = bytes(
+            a ^ b
+            for a, b in zip(ciphertext, stream[block * 64:block * 64 + len(ciphertext)])
+        )
         parsed = _valid_payload(payload)
         if parsed is not None:
             return offset, length, payload, parsed
