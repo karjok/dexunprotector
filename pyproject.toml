@@ -1,11 +1,13 @@
 [project]
 name = "dexunprotector"
-version = "1.8.0"
+version = "2.0.0"
 description = "Offline DEX extractor for DexProtector-protected APKs"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "capstone>=5.0",
     "pycryptodome>=3.20",
+    "unicorn>=2.1",
     "zstandard>=0.22",
 ]
 

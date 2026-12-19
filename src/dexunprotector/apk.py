@@ -293,12 +293,68 @@ def pull_package(package: str, serial: str | None = None,
     return paths
 
 
-def has_protector(path: str) -> bool:
-    for apk_path in iter_apks(path):
+NO_PROTECTOR_WARNING = (
+    "no DexProtector artifacts found; APK is not protected by DexProtector"
+)
+
+_PROTECTOR_ASSET_NAMES = {
+    "assets/se.dat",
+    "assets/classes.dex.dat",
+    "assets/dp.arm-v7.so.dat",
+    "assets/dp.mp3",
+    "assets/dp_db.mp3",
+}
+_ASSETS_DAT_NAME = "assets/assets.dat"
+
+
+def _dex_has_dexprotector_marker(zf: zipfile.ZipFile,
+                                 names: list[str]) -> bool:
+    for name in names:
+        low = name.lower()
+        if not low.endswith(".dex") or "/" in name:
+            continue
         try:
-            with zipfile.ZipFile(apk_path) as zf:
-                if any(name.endswith("libdexprotector.so") for name in zf.namelist()):
-                    return True
-        except (OSError, zipfile.BadZipFile):
+            with zf.open(name) as fh:
+                tail = b""
+                while True:
+                    chunk = fh.read(1 << 20)
+                    if not chunk:
+                        break
+                    data = tail + chunk
+                    if b"dexprotector" in data.lower():
+                        return True
+                    tail = data[-16:]
+        except (OSError, KeyError, zipfile.BadZipFile):
             continue
     return False
+
+
+def protector_markers(path_or_paths) -> list[str]:
+    """Return known DexProtector markers found in an APK set."""
+    if isinstance(path_or_paths, (str, os.PathLike)):
+        paths = [path_or_paths]
+    else:
+        paths = list(path_or_paths)
+    markers: set[str] = set()
+    for path in paths:
+        for apk_path in iter_apks(path):
+            try:
+                with zipfile.ZipFile(apk_path) as zf:
+                    names = zf.namelist()
+                    low_names = {name.lower(): name for name in names}
+                    strong = [
+                        name for low, name in low_names.items()
+                        if low.endswith("libdexprotector.so")
+                        or low in _PROTECTOR_ASSET_NAMES
+                    ]
+                    if not strong and _ASSETS_DAT_NAME in low_names:
+                        if _dex_has_dexprotector_marker(zf, names):
+                            strong = [_ASSETS_DAT_NAME]
+                    markers.update(strong)
+            except (OSError, zipfile.BadZipFile):
+                continue
+    return sorted(markers)
+
+
+def has_protector(path: str) -> bool:
+    return bool(protector_markers(path))

@@ -41,7 +41,7 @@ def _package_and_apk(target):
     return package, base
 
 
-def main(argv=None):
+def _main(argv=None):
     parser = argparse.ArgumentParser(prog="dexunprotector")
     parser.add_argument("apk", nargs="*",
                         help="APK file, split-APK directory, "
@@ -63,14 +63,15 @@ def main(argv=None):
     parser.add_argument("--serial", help="adb device serial")
     parser.add_argument("-o", "--out", default=None, help="output directory")
     parser.add_argument("--header", help="44-byte header as 88 hex chars")
+    parser.add_argument("--table-header", metavar="HEX",
+                        help="44-byte resource-table header (hex)")
+    parser.add_argument("--string-header", metavar="HEX",
+                        help="66-byte string-table header (hex)")
     parser.add_argument("--keys", default=None, help="custom key database JSON")
     parser.add_argument("--max-ct", type=int, default=None,
                         help="maximum ciphertext bytes per container frame")
     parser.add_argument("--jadx", action="store_true",
                         help="decompile extracted DEX with jadx")
-    parser.add_argument("--reconstruct", action="store_true",
-                        help="annotate jadx sources with string/access index "
-                             "IDs and write mapping TSVs (implies --jadx)")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="show extraction warnings and details")
     parser.add_argument("-q", "--quiet", action="store_true",
@@ -84,12 +85,29 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
+    def _hex_header(value, size, label):
+        if value is None:
+            return None
+        try:
+            raw = bytes.fromhex(value)
+        except ValueError:
+            parser.error(f"{label} is not hex")
+        if len(raw) != size:
+            parser.error(f"{label} must be {size} bytes ({size * 2} hex chars)")
+        return raw
+
+    table_header = _hex_header(args.table_header, 44, "--table-header")
+    string_header = _hex_header(args.string_header, 66, "--string-header")
+    if (table_header is None) != (string_header is None):
+        parser.error("--table-header and --string-header must be used together")
+
     ui = Printer(
         color=False if args.no_color else None,
         quiet=args.quiet,
         show_banner=not args.no_banner,
     )
     started = time.monotonic()
+    progress = None if args.quiet else ui.step
 
     if args.selftest:
         ui.banner(__version__)
@@ -129,7 +147,7 @@ def main(argv=None):
         derive_mode = True
     else:
         derive_mode = "auto"
-    jadx_mode = args.jadx or args.reconstruct
+    jadx_mode = args.jadx
     if jadx_mode and shutil.which("jadx") is None:
         ui.warn("jadx not found on PATH; Java sources will not be generated")
 
@@ -175,9 +193,11 @@ def main(argv=None):
                 out_dir,
                 header=best.header,
                 jadx=jadx_mode,
-                reconstruct=args.reconstruct,
                 max_ct=args.max_ct,
                 verbose=args.verbose,
+                table_header=table_header,
+                string_header=string_header,
+                progress=progress,
             )
             if not report.assets and not args.verbose:
                 continue
@@ -221,9 +241,11 @@ def main(argv=None):
                 keys_path=args.keys,
                 derive=derive_mode,
                 jadx=jadx_mode,
-                reconstruct=args.reconstruct,
                 max_ct=args.max_ct,
                 verbose=args.verbose,
+                table_header=table_header,
+                string_header=string_header,
+                progress=progress,
             )
         except Exception as exc:
             ui.error(f"{target}: {exc}")
@@ -265,9 +287,11 @@ def main(argv=None):
                         keys_path=args.keys,
                         derive=False,
                         jadx=jadx_mode,
-                        reconstruct=args.reconstruct,
                         max_ct=args.max_ct,
                         verbose=args.verbose,
+                        table_header=table_header,
+                        string_header=string_header,
+                        progress=progress,
                     )
                 elif result and result.headers:
                     ui.warn(f"Captured {len(result.headers)} header(s), "
@@ -281,6 +305,14 @@ def main(argv=None):
 
     ui.summary(reports, time.monotonic() - started)
     return 0 if any(report.ok for report in reports) else 1
+
+
+def main(argv=None):
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        print("\n[!] interrupted by user", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

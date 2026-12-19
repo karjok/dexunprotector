@@ -293,8 +293,14 @@ def save_keys(path: str, keys: list[CapturedKey]) -> None:
     data = {"keys": []}
     if os.path.exists(path):
         with open(path) as fh:
-            data = json.load(fh)
+            loaded = json.load(fh)
+        if isinstance(loaded, list):
+            data = {"keys": loaded}
+        elif isinstance(loaded, dict):
+            data = loaded
     entries = data.get("keys", [])
+    if not isinstance(entries, list):
+        entries = []
     for key in keys:
         entry = {
             "id": key.package,

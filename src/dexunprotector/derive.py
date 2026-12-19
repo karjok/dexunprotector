@@ -1,8 +1,11 @@
-"""Offline header derivation for a supported DexProtector build.
+"""Generic static header/string derivation for DexProtector-protected APKs.
 
-The derivation reproduces the native core's key ladder using only data that is
-already inside the APK (plus the static profile constants in
-:mod:`dexunprotector.derive_profile`).
+The generic native chain in :mod:`dexunprotector.native_chain` is
+authoritative for the observed native-core families.  The legacy profile
+helpers and vectors below are retained for compatibility and the built-in
+derivation selftest; they are not used by successful generic derivations.
+
+Legacy chain reference (profile constants in :mod:`dexunprotector.derive_profile`):
 
 Chain (verified against the live L1 output and the known outer-DEX key)::
 
@@ -58,6 +61,12 @@ _EXPECTED_L1_B2 = bytes.fromhex(
 )
 
 _PIN_RECORD_INDEX = 3
+
+# 17.x string layer: the ladder continues past the resource-5 header and the
+# final levels feed the resource table and the string table.
+_PROFILE2_L2_LABEL = 0xF9A939C6FCAE9717
+_PROFILE2_L3_LABEL = 0xE196DE1BC97AB57A
+_PROFILE2_TABLE_LABEL = 0x5D4E7CCFF0335568
 
 # Second supported profile (17.x ChaCha20-Poly1305 build).  The pin/self-hash
 # stage collapses to a constant pre-L1 seed; the loader then mixes in the
@@ -242,17 +251,71 @@ def selftest() -> bool:
         return False
 
 
+def _profile1_seed(context: str, cert: bytes) -> bytes:
+    """Recompute the full Profile 1 pre-L1 seed from the base APK."""
+    try:
+        with zipfile.ZipFile(context) as zf:
+            classes_dex = zf.read("classes.dex")
+    except (KeyError, OSError, zipfile.BadZipFile) as exc:
+        raise ValueError(
+            f"cannot read classes.dex from the base APK: {exc}"
+        ) from exc
+
+    cert_key = hashlib.sha256(hashlib.sha256(cert).digest()).digest()
+    seed = _mix(_hmac(_X_KEY, _X_CONST), _PIN_BLOB)
+
+    pin_record = _PIN_BLOB[_PIN_RECORD_INDEX * 0x28:
+                          (_PIN_RECORD_INDEX + 1) * 0x28]
+    seed = _mix(seed, _dp_decrypt(cert_key, pin_record))
+
+    seed = _mix(seed, classes_dex[:0x400])
+    seed = _mix(seed, _dp_decrypt(_CORE_HASH, _CORE_KEY_BLOCK))
+    return _mix(seed, _java_key())
+
+
+def _derive_native(apk_path: str, blobs: dict[str, bytes],
+                   context: str, paths: list[str] | None = None):
+    """Generic native derivation used before the legacy profile fallbacks."""
+    from . import native_chain
+
+    return native_chain.derive_native(
+        apk_path, blobs, base_apk=context, paths=paths or [context]
+    )
+
+
+def _derive_native_header(apk_path: str, blobs: dict[str, bytes],
+                          context: str, paths: list[str] | None = None
+                          ) -> bytes | None:
+    """Generic fallback: emulate the native loader/core PRK chain."""
+    derived = _derive_native(apk_path, blobs, context, paths)
+    if derived is None:
+        return None
+    return derived.header
+
+
 def derive_header(apk_path: str, blobs: dict[str, bytes],
-                  base_apk: str | None = None) -> bytes | None:
-    """Return the 44-byte container header for a recognised profile.
+                  base_apk: str | None = None,
+                  paths: list[str] | None = None) -> bytes | None:
+    """Return the 44-byte container header for a recognised build.
 
-    ``None`` means this APK is not the profiled build.  A recognised build
-    whose certificate or data does not match raises :class:`ValueError`.
-
-    ``base_apk`` supplies the signing certificate and ``classes.dex`` when the
-    protected container lives in a split APK.
+    Generic native derivation is authoritative.  The legacy profile constants
+    below are kept only as a compatibility fallback for older test fixtures
+    that do not ship a usable native core.
     """
     context = base_apk or apk_path
+    all_paths = list(paths or [context])
+    if context not in all_paths:
+        all_paths.insert(0, context)
+    try:
+        native_header = _derive_native_header(apk_path, blobs, context, all_paths)
+        if native_header is not None:
+            return native_header
+    except ValueError:
+        if not any(hashlib.sha256(blob).hexdigest() in
+                   (PROFILE_ASSET_SHA256, _PROFILE2_ASSET_SHA256)
+                   for blob in blobs.values()):
+            raise
+
     asset = None
     asset_sha = None
     for blob in blobs.values():
@@ -285,23 +348,7 @@ def derive_header(apk_path: str, blobs: dict[str, bytes],
             + cert_sha
         )
 
-    try:
-        with zipfile.ZipFile(context) as zf:
-            classes_dex = zf.read("classes.dex")
-    except (KeyError, OSError, zipfile.BadZipFile) as exc:
-        raise ValueError(f"cannot read classes.dex from the base APK: {exc}") from exc
-
-    cert_key = hashlib.sha256(hashlib.sha256(cert).digest()).digest()
-
-    seed = _mix(_hmac(_X_KEY, _X_CONST), _PIN_BLOB)
-
-    pin_record = _PIN_BLOB[_PIN_RECORD_INDEX * 0x28:
-                          (_PIN_RECORD_INDEX + 1) * 0x28]
-    seed = _mix(seed, _dp_decrypt(cert_key, pin_record))
-
-    seed = _mix(seed, classes_dex[:0x400])
-    seed = _mix(seed, _dp_decrypt(_CORE_HASH, _CORE_KEY_BLOCK))
-    seed = _mix(seed, _java_key())
+    seed = _profile1_seed(context, cert)
 
     l1 = _prf(seed, _L1)
     b1, b2 = l1[:32], l1[32:64]
@@ -314,3 +361,79 @@ def derive_header(apk_path: str, blobs: dict[str, bytes],
     stream_key = _hmac(b2, b"\x01")
     key_block = _dp_decrypt(stream_key, asset[:0x30])
     return key_block[:32] + asset[0x30:0x3C]
+
+
+_PROFILE2_STRING = {
+    "asset_sha256": _PROFILE2_ASSET_SHA256,
+    "cert_sha256": _PROFILE2_CERT_SHA256,
+    "pre_seed": _PROFILE2_PRE_SEED,
+    "loader_key": _PROFILE2_LOADER_KEY,
+    "labels": (_L1, _PROFILE2_L2_LABEL, _PROFILE2_L3_LABEL),
+    "table_label": _PROFILE2_TABLE_LABEL,
+}
+
+# Add one entry per build profile whose string-layer headers are known.
+_STRING_PROFILES = (_PROFILE2_STRING,)
+
+
+def derive_string_headers(apk_path: str, blobs: dict[str, bytes],
+                          base_apk: str | None = None,
+                          paths: list[str] | None = None) -> dict | None:
+    """Return the string-layer headers derived by the native chain."""
+    context = base_apk or apk_path
+    all_paths = list(paths or [context])
+    if context not in all_paths:
+        all_paths.insert(0, context)
+    derived = _derive_native(apk_path, blobs, context, all_paths)
+    if derived is None:
+        return None
+    if derived.table_header and derived.string_header:
+        return {
+            "asset_sha256": derived.asset_sha256,
+            "table": derived.table_header,
+            "string": derived.string_header,
+        }
+    if derived.kind == "classic" and derived.classic_key is not None:
+        return {
+            "asset_sha256": derived.asset_sha256,
+            "kind": "classic",
+            "key": derived.classic_key,
+            "a": derived.classic_a,
+            "b": derived.classic_b,
+        }
+    return None
+
+
+def derive_string_profile(apk_path: str, blobs: dict[str, bytes],
+                          base_apk: str | None = None,
+                          paths: list[str] | None = None) -> dict | None:
+    """Return the string-layer profile from generic native derivation."""
+    context = base_apk or apk_path
+    all_paths = list(paths or [context])
+    if context not in all_paths:
+        all_paths.insert(0, context)
+    derived = _derive_native(apk_path, blobs, context, all_paths)
+    if derived is None:
+        return None
+    if derived.kind == "aead" and derived.table_header and derived.string_header:
+        return {
+            "kind": "aead",
+            "asset_sha256": derived.asset_sha256,
+            "table": derived.table_header,
+            "string": derived.string_header,
+        }
+    if derived.kind == "classic" and derived.classic_key is not None:
+        return {
+            "kind": "classic",
+            "asset_sha256": derived.asset_sha256,
+            "key": derived.classic_key,
+            "a": derived.classic_a,
+            "b": derived.classic_b,
+        }
+    if derived.decryptor is not None:
+        return {
+            "kind": "native",
+            "asset_sha256": derived.asset_sha256,
+            "decryptor": derived.decryptor,
+        }
+    return None
