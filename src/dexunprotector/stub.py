@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import zipfile
 
+from .strings import decode_mutf8
+
 ACC_STATIC = 0x0008
 ACC_NATIVE = 0x0100
 
@@ -46,7 +48,7 @@ def _strings(data: bytes) -> list[str]:
         pos = int.from_bytes(data[offset + 4 * index: offset + 4 * index + 4], "little")
         _, pos = _uleb(data, pos)
         end = data.index(b"\x00", pos)
-        out.append(data[pos:end].decode("utf-8", "replace"))
+        out.append(decode_mutf8(data[pos:end]))
     return out
 
 

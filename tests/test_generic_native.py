@@ -4,7 +4,7 @@ import struct
 
 from Crypto.Cipher import ChaCha20_Poly1305
 
-from dexunprotector import dalvik, derive, native_chain, strings
+from dexunprotector import dalvik, derive, native_chain, stub, strings
 
 
 def _uleb(value: int) -> bytes:
@@ -150,3 +150,19 @@ def test_unpack_outer_core_rejects_arm32(tmp_path):
     data[18:20] = (40).to_bytes(2, "little")
     with pytest.raises(ValueError, match="armeabi-v7a.*only ELF64 AArch64"):
         native.unpack_outer_core(bytes(data))
+
+
+def test_stub_strings_decode_modified_utf8():
+    items = [(b"", 0), (b"\xC0\x80", 1),
+             (b"\xED\xA0\x80\xED\xB0\x80", 2)]
+    ids_off = 0x70
+    data_off = ids_off + 4 * len(items)
+    buf = bytearray(data_off)
+    offsets = []
+    for raw, units in items:
+        offsets.append(len(buf))
+        buf += bytes([units]) + raw + b"\x00"
+    for index, offset in enumerate(offsets):
+        struct.pack_into("<I", buf, ids_off + 4 * index, offset)
+    struct.pack_into("<II", buf, 0x38, len(items), ids_off)
+    assert stub._strings(bytes(buf)) == ["", "\x00", "\U00010000"]
