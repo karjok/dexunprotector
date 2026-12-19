@@ -289,6 +289,8 @@ def _main(argv=None):
                         jadx=jadx_mode,
                         max_ct=args.max_ct,
                         verbose=args.verbose,
+                        table_header=table_header,
+                        string_header=string_header,
                         progress=progress,
                     )
                 elif result and result.headers:
