@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-1.10.0-1f6feb?style=flat-square" alt="Version 1.10.0"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-2.0.0-1f6feb?style=flat-square" alt="Version 2.0.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-2ea44f?style=flat-square" alt="GPL-3.0-or-later"></a>
 </p>
 
